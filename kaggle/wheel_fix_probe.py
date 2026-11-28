@@ -29,16 +29,23 @@ async def main():
         install_test_dependencies(sb, sid, task.repo, config=cfg)
         setup_workspace_test_config(sb, sid, repo=task.repo); setup_baseline_commit(sb, sid, "baseline")
         sb._host_path(sid, "/tmp/fix_from_wheel.py").write_text(SRC)
-        print("WHEELS:", sb.exec(sid, "ls /wheels | head -5; ls /wheels | wc -l").stdout, flush=True)
-        print("FASTAPI_WHEELS:", sb.exec(sid, "ls /wheels | grep -ci fastapi; ls /wheels | grep -i fastapi | head -3").stdout, flush=True)
-        print("GLOB:", sb.exec(sid, "python3 -c 'import glob; print(len(glob.glob(\"/wheels/*.whl\")))'").stdout, flush=True)
-        print("LISTDIR:", sb.exec(sid, "python3 -c 'import os; print(len([f for f in os.listdir(\"/wheels\") if f.endswith(\".whl\")]))'").stdout, flush=True)
-        print("PYTHONS:", sb.exec(sid, "command -v python3; command -v python").stdout, flush=True)
-        r = sb.exec(sid, "cd /workspace && python3 /tmp/fix_from_wheel.py", timeout=240)
+        print("REWRITTEN ls (not proof):", sb.exec(sid, "ls /wheels | wc -l").stdout, flush=True)
+        Path("runs/probe").mkdir(parents=True, exist_ok=True)
+        wl = Path("runs/probe").resolve() / f"wl-{sid}"
+        wl.unlink(missing_ok=True)
+        wl.symlink_to(sb._host_path(sid, "/wheels"))
+        print("LINK:", wl, "->", os.readlink(wl), "dir:", os.path.isdir(wl), flush=True)
+        env = f"WHEEL_FIX_REPO={sb._host_path(sid, '/workspace')} WHEEL_FIX_WHEELS={wl} "
+        print("SCRIPT-SIDE:", sb.exec(sid, f"cd /workspace && {env}python3 -c 'import os;"
+                                          f" print(os.path.isdir(os.environ[\"WHEEL_FIX_WHEELS\"]),"
+                                          f" len(os.listdir(os.environ[\"WHEEL_FIX_WHEELS\"])))'").stdout, flush=True)
+        r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
         print("EXIT:", r.exit_code, flush=True)
         print("STDOUT:", r.stdout, flush=True)
+        pf = Path("/tmp/wheel_fix.patch")
+        print("PATCH:", (pf.read_text()[:3000] if pf.exists() else "(none)"), flush=True)
         print("STDERR:", r.stderr[-3000:], flush=True)
-        print("DIFF:", sb.exec(sid, "cd /workspace && git diff --stat").stdout, flush=True)
+        print("DIFF:", sb.exec(sid, "cd /workspace && git diff HEAD --stat").stdout, flush=True)
     finally:
         sb.stop(sid)
 

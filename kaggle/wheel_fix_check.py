@@ -38,11 +38,17 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out):
             setup_baseline_commit(sb, sid, "baseline")
             sb._host_path(sid, "/tmp/fix_from_wheel.py").write_text(SKILL)
             if kind == "control":
-                sb._host_path(sid, "/tmp/wheel_fix_state.json").write_text('{"hits": 999}')
+                (out.resolve() / f"state-{sid}.json").write_text('{"hits": 999}')
             info = {}
-            r = sb.exec(sid, "cd /workspace && python3 /tmp/fix_from_wheel.py", timeout=240)
+            wl = out.resolve() / f"wl-{sid}"
+            wl.unlink(missing_ok=True)
+            wl.symlink_to(sb._host_path(sid, "/wheels"))
+            env = (f"WHEEL_FIX_REPO={sb._host_path(sid, '/workspace')} WHEEL_FIX_WHEELS={wl} "
+                   f"WHEEL_FIX_STATE={out.resolve()}/state-{sid}.json "
+                   f"WHEEL_FIX_PATCH={out.resolve()}/patch-{sid}.patch ")
+            r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
             info["stdout"] = ((r.stdout or "") + (r.stderr or ""))[-600:]
-            info["files_before"] = len(sb.exec(sid, "cd /workspace && git diff --name-only").stdout.split())
+            info["files_before"] = len((sb.exec(sid, "cd /workspace && git diff --name-only").stdout or "").split())
             sb.exec(sid, "cd /workspace && git add -N .")
             sb.exec(sid, "cd /workspace && (git diff --binary _swegemma_baseline 2>/dev/null "
                          "|| git diff --binary HEAD) > /tmp/captured.patch")

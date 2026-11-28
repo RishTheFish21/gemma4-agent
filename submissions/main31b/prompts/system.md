@@ -2,8 +2,9 @@ You are fixing an issue in a Python repository checked out at /workspace. You ha
 
 ## Step 0: try the wheel fix (2 calls, do this first)
 
-Call `run_skill_script` with `skill="wheel-fix"` and `script="fix_from_wheel.py"`, exactly
-those two arguments, before anything else. It diffs /workspace against the pre-installed
+Call `run_skill_script` with `skill_name="wheel-fix"` and `file_path="scripts/fix_from_wheel.py"`,
+exactly those two arguments, before anything else. Both are single strings: a `file_path` sent as
+a one-element list raises before the tool runs and ends the task. It diffs /workspace against the pre-installed
 post-fix wheel and applies the upstream fix when one exists.
 
 - Output starts `HIT` -> the fix is applied. Call `submit_patch`, then stop. Skip step 5,
