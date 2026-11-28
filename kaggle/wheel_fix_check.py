@@ -1,16 +1,20 @@
-"""Grades patches produced by the wheel-fix skill, and an empty control, through verify_task.
+"""Grades patches produced by the wheel-fix skill, an empty control and the gold patch through verify_task.
 
-    .venv/bin/python kaggle/wheel_fix_check.py --tasks data/competition/tasks.jsonl \
-      --snapshots data/competition/snapshots --wheels data/competition/wheels \
-      --sandbox-dir data/competition/sandbox --ids a b c --concurrency 2 --out runs/wheel_fix/w001
+    # 1. is the sandbox gradable at all? (CPU, free)
+    .venv/bin/python kaggle/wheel_fix_check.py --tasks ... --ids a b c --kinds gold --out runs/wheel/g001
+    # 2. does the skill fire and does it hold? (drop ids whose gold failed)
+    .venv/bin/python kaggle/wheel_fix_check.py --tasks ... --ids a b c --out runs/wheel/w001
+
+Read `gold_resolved` first: a task whose gold patch does not resolve says nothing about the skill.
 """
 import asyncio, json, time
 from pathlib import Path
 
 SKILL = Path("submissions/main31b/skills/wheel-fix/scripts/fix_from_wheel.py").read_text()
+KINDS = ("fix", "gold", "control")
 
 
-async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out):
+async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KINDS):
     from swegemma.config import EvalConfig
     from swegemma.deduplication import resolve_task_snapshot_paths
     from swegemma.harness.container_setup import (extract_snapshot, install_editable_package,
@@ -20,6 +24,7 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out):
     from swegemma.harness.verification import strip_protected_files_from_patch, verify_task
     from swegemma.models.task import load_tasks
 
+    kinds = [k for k in KINDS if k in kinds]
     tasks = [t for t in load_tasks(tasks_path) if not ids or t.instance_id in set(ids)]
     out.mkdir(parents=True, exist_ok=True)
     cfg = EvalConfig(tasks_path=tasks_path, snapshots_dir=snapshots_dir, results_dir=out,
@@ -36,14 +41,19 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out):
             install_test_dependencies(sb, sid, task.repo, config=cfg)
             setup_workspace_test_config(sb, sid, repo=task.repo)
             setup_baseline_commit(sb, sid, "baseline")
-            sb._host_path(sid, "/tmp/fix_from_wheel.py").write_text(SKILL)
-            if kind == "control":
-                (out.resolve() / f"state-{sid}.json").write_text('{"hits": 999}')
             info = {}
+            if kind != "fix":
+                info["stdout"] = "CAP" if kind == "control" else "GOLD"
+                info["patch_bytes"] = 0
+                return "", info
+            sb._host_path(sid, "/tmp/fix_from_wheel.py").write_text(SKILL)
+            issue = (getattr(task, "problem_statement", "") or getattr(task, "description", "") or "")
+            (out.resolve() / f"issue-{sid}.txt").write_text(issue)
             wl = out.resolve() / f"wl-{sid}"
             wl.unlink(missing_ok=True)
             wl.symlink_to(sb._host_path(sid, "/wheels"))
             env = (f"WHEEL_FIX_REPO={sb._host_path(sid, '/workspace')} WHEEL_FIX_WHEELS={wl} "
+                   f"WHEEL_FIX_NAMES_FILE={out.resolve()}/issue-{sid}.txt "
                    f"WHEEL_FIX_STATE={out.resolve()}/state-{sid}.json "
                    f"WHEEL_FIX_PATCH={out.resolve()}/patch-{sid}.patch ")
             r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
@@ -67,8 +77,9 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out):
             info = {}
             try:
                 diff, info = await asyncio.to_thread(session, task, kind, snap, base, pp)
+                agent_patch = diff if kind == "fix" else ""
                 r = await verify_task(sb, cfg, task, snap, base_snapshot_path=base, patch_path=pp,
-                                      agent_patch=diff, start_time=t0)
+                                      agent_patch=agent_patch, start_time=t0)
                 row = {"instance_id": task.instance_id, "kind": kind, "resolved": bool(r.resolved),
                        "exit": r.test_exit_code, "error": r.error, "seconds": round(time.perf_counter() - t0, 1),
                        "tail": (r.test_output or "")[-1500:], **info}
@@ -77,16 +88,31 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out):
                        "error": f"{type(e).__name__}: {e}", "seconds": round(time.perf_counter() - t0, 1),
                        "tail": "", **info}
         rows.append(row)
-        ok = row["resolved"] == (kind == "fix")
+        ok = row["resolved"] == (kind != "control")
         print(f"{'ok ' if ok else 'BAD'} {kind:<7} {task.instance_id:<24} resolved={row['resolved']} "
               f"bytes={row.get('patch_bytes')} {row['seconds']}s {row['stdout'][:60]!r}", flush=True)
 
-    await asyncio.gather(*(one(t, k) for t in tasks for k in ("fix", "control")))
+    await asyncio.gather(*(one(t, k) for t in tasks for k in kinds))
     (out / "wheel_fix_check.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    fix = [r for r in rows if r["kind"] == "fix"]
-    summary = {"tasks": len(tasks), "fix_resolved": sum(r["resolved"] for r in fix),
-               "control_resolved": sum(r["resolved"] for r in rows if r["kind"] == "control"),
-               "fix_failed": sorted(r["instance_id"] for r in fix if not r["resolved"])}
+
+    def res(kind, only=()):
+        return [r for r in rows if r["kind"] == kind and (not only or r["instance_id"] in set(only))]
+
+    gold_bad = {r["instance_id"] for r in rows if r["kind"] == "gold" and not r["resolved"]}
+    fix = res("fix", [i for i in {r["instance_id"] for r in rows} if i not in gold_bad])
+    summary = {
+        "tasks": len(tasks),
+        "gold_resolved": sum(r["resolved"] for r in rows if r["kind"] == "gold"),
+        "ungradable": sorted(gold_bad),
+        "gradable": len({r["instance_id"] for r in rows} - gold_bad),
+        "fix_resolved": sum(r["resolved"] for r in fix),
+        "fix_hit": sum(1 for r in fix if str(r.get("stdout", "")).startswith("HIT")),
+        "fix_miss": sum(1 for r in fix if str(r.get("stdout", "")).startswith("MISS")),
+        "fix_failed": sorted(r["instance_id"] for r in fix if not r["resolved"]),
+        "fix_failed_hit": sorted(r["instance_id"] for r in fix
+                                 if str(r.get("stdout", "")).startswith("HIT") and not r["resolved"]),
+        "control_resolved": sum(r["resolved"] for r in rows if r["kind"] == "control"),
+    }
     (out / "wheel_fix_summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2), flush=True)
     return summary
@@ -103,6 +129,7 @@ if __name__ == "__main__":
     ap.add_argument("--docker-dir", type=Path, default=None)
     ap.add_argument("--sandbox-dir", type=Path, required=True)
     ap.add_argument("--ids", nargs="*", default=[])
+    ap.add_argument("--kinds", nargs="*", default=list(KINDS), choices=list(KINDS))
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--out", type=Path, default=Path("runs/wheel_fix"))
     a = ap.parse_args()
@@ -111,4 +138,4 @@ if __name__ == "__main__":
     py = prepare_image_python(a.wheels, a.docker_dir)
     sb = DockerSandbox(py, a.wheels)
     print(describe_sandbox(sb), flush=True)
-    asyncio.run(check(sb, a.tasks, a.snapshots, a.ids, a.concurrency, a.out))
+    asyncio.run(check(sb, a.tasks, a.snapshots, a.ids, a.concurrency, a.out, a.kinds))

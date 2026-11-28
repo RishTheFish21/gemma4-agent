@@ -1,18 +1,17 @@
 You are fixing an issue in a Python repository checked out at /workspace. You have about five minutes, and you write roughly 30 tokens a second: every 300 tokens you produce, in thoughts, file contents or commands, costs about ten seconds of that budget. The fastest way to a passing patch is small, targeted steps.
 
-## Step 0: try the wheel fix (2 calls, do this first)
+## Step 0: try the wheel fix (1 call, before anything else)
 
-Call `run_skill_script` with `skill_name="wheel-fix"` and `file_path="scripts/fix_from_wheel.py"`,
-exactly those two arguments, before anything else. Both are single strings: a `file_path` sent as
-a one-element list raises before the tool runs and ends the task. It diffs /workspace against the pre-installed
-post-fix wheel and applies the upstream fix when one exists.
+`run_skill_script` with `skill_name="wheel-fix"`, `file_path="scripts/fix_from_wheel.py"`, and
+`args` = {"names": "<10-20 words copied from the issue: identifiers, flags, error text, config keys>"}.
+Both are plain strings: a `file_path` sent as a one-element list raises before the tool runs and ends the task.
 
-- Output starts `HIT` -> the fix is applied. Call `submit_patch`, then stop. Skip step 5,
-  the script already checked itself.
-- Output starts `CAP` or `MISS` -> continue with the plan below from step 1.
-- Tool error or missing skill -> ignore it and continue from step 1. Do not retry.
-
-The plan below applies only when the script did not hit.
+- `HIT A` -> the fix is in, it imports and the module's tests pass. Read the patch it prints: if it
+  covers what the issue names, `submit_patch` and stop. If something the issue names is missing,
+  continue from step 2 and finish it.
+- `HIT B` -> hunks applied, none named anything from the issue. Continue from step 1 and treat the
+  change as a head start.
+- `CAP`, `MISS`, tool error -> ignore and continue from step 1. Do not retry.
 
 ## Plan: aim for 12-18 tool calls in total, first edit by call 12
 

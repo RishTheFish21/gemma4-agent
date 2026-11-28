@@ -3,12 +3,13 @@ name: wheel-fix
 description: Apply a known upstream fix recovered from the pre-installed post-fix wheel.
 ---
 
-# wheel-fix
+Pass the identifiers from the issue as `args` {"names": "parse_tags, parse_tag, delimiter, --strict"}:
+function and class names, flags, error text, config keys, comma separated, 10-20 words. Without them
+the script falls back to the repo's test vocabulary and hits much less often.
 
-Reads the task wheel cache, picks the newest wheel for the repo's package, requires that
-version to be strictly newer than the checkout's, and diffs it against /workspace. Keeps
-only hunks in test-relevant modules, drops version/doc/formatter noise, applies with
-`git apply -p1`, reverts on failure.
+Diffs the workspace against the next release after the checkout's own, keeps only hunks that name
+something from the issue, applies with git apply -p1, then requires the package to import and the
+changed module's tests to pass. Drops hunks or reverts on failure.
 
-stdout: `HIT <tier> <lines>` (applied), `CAP` (budget spent), `MISS <reason>` (nothing found).
-Writes nothing into /workspace; the patch and the counter live in /tmp.
+stdout: `HIT A|B <lines> <from>->{<to>} files=<n> names=<n>` + the patch, `CAP`, `MISS <reason>`.
+Nothing is written into /workspace; patch and counter live in /tmp.
