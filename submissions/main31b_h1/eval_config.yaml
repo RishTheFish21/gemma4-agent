@@ -1,0 +1,10 @@
+# fast2 keeps fast_cap's 24 tool-call cap: the harness warns every call once 10 or fewer remain, which in r001
+# is about where agents should have been wrapping up instead of timing out (2/3 of sessions did)
+# r012 (cap 25): 31 of 86 sessions used 24+ calls, most with minutes left, and about a dozen had their
+# first edit refused by the cap. The warning still starts 10 calls before the end.
+evaluation:
+  # the hidden test run has its own 300 s limit (verification_timeout_seconds), so this only caps a hung command
+  timeout_seconds: 120
+  max_tool_calls: 28
+  max_time_minutes: 5
+  max_turns: 100

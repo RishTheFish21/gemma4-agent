@@ -1,0 +1,5 @@
+name: swe_main31b_h1_agent
+agent_class: SequentialAgent
+sub_agents:
+  - config_path: sub_agents/fast.yaml
+  - config_path: sub_agents/think.yaml

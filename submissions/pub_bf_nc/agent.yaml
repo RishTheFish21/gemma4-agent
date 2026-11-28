@@ -1,0 +1,8 @@
+name: swe_agent
+model: gemma-4-31b-it-qat-w4a16-ct
+instruction: !include prompts/root.md
+tools:
+  - submit_patch
+  - agent_tool:
+      config_path: sub/solver.yaml
+generate_content_config: !include configs/root_sampling.yaml

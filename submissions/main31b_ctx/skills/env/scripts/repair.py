@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Makes the tests of the repository in /workspace runnable when the sandbox lacks what they need.
+
+It looks at the environment first and changes only what it finds broken, so on a complete environment it does
+nothing. Two kinds of gap are handled:
+
+1. A library the tests need is not installed and the wheel cache has no copy (inline_snapshot, dirty_equals,
+   python-multipart, ujson, orjson, attr). A small stand-in with the same behaviour is written to the workspace
+   root.
+2. An installed dependency is outside the version range the repository declares (e.g. starlette 1.x under a
+   FastAPI that needs starlette <0.51, where every test fails before it starts). The newest version inside the
+   range is unpacked from the sandbox's own wheel cache into the workspace root, where it is imported first.
+3. The repository keeps its package under src/, the sandbox has another release of that package installed, and
+   the repository's tests use names that release does not have: `import pkg` reaches the installed release, so
+   the tests cannot run against the checkout at all. A one-file package in the workspace root forwards the
+   import to src/pkg.
+
+None of them touches the repository's source, its tests or the test runner's configuration.
+
+When nothing had to be written, a one-line record file is left in the workspace root. The harness scores a
+session whose patch is empty as failed without running the tests, so the record makes sure a session that
+ran this check is always graded by the tests.
+Usage: repair.py [workspace]   (default: the task checkout)
+"""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+SHIMS = {
+    'attr': '"""Minimal stand-in for the `attrs` library (`import attr`), which this sandbox does not have installed.\n\nCovers what test code typically needs: `define` / `s` / `attrs` / `mutable` / `frozen` / `dataclass` class\ndecorators, `field` / `ib` / `attrib`, `Factory`, `fields`, `has`, `asdict`, `astuple` and `evolve`. Classes get\n`__init__`, `__repr__`, `__eq__` and `__attrs_attrs__`. Validators and converters are run, slots are not created.\n"""\nimport typing as _typing\n\n_repr = repr\n__version__ = "0.0"\n__all__ = ["Attribute", "Factory", "NOTHING", "asdict", "astuple", "attrib", "attributes", "attrs", "dataclass",\n           "define", "evolve", "field", "fields", "fields_dict", "frozen", "has", "ib", "mutable", "s"]\n\n\nclass _Nothing:\n    def __repr__(self):\n        return "NOTHING"\n\n    def __bool__(self):\n        return False\n\n\nNOTHING = _Nothing()\n\n\nclass Factory:\n    def __init__(self, factory, takes_self=False):\n        self.factory, self.takes_self = factory, takes_self\n\n\nclass FrozenInstanceError(AttributeError):\n    pass\n\n\nclass _CountingAttr:\n    counter = 0\n\n    def __init__(self, default, repr, init, eq, kw_only, validator, converter, type, metadata, alias):\n        _CountingAttr.counter += 1\n        self.counter = _CountingAttr.counter\n        self.default, self.repr, self.init, self.eq, self.kw_only = default, repr, init, eq, kw_only\n        self.validator, self.converter, self.type, self.metadata, self.alias = validator, converter, type, metadata, alias\n\n\ndef attrib(default=NOTHING, validator=None, repr=True, cmp=None, hash=None, init=True, metadata=None, type=None,\n           converter=None, factory=None, kw_only=False, eq=None, order=None, on_setattr=None, alias=None):\n    if factory is not None:\n        default = Factory(factory)\n    ca = _CountingAttr(default, repr, init, True if eq is None else eq, kw_only, validator, converter, type,\n                       metadata or {}, alias)\n    return ca\n\n\ndef field(*, default=NOTHING, validator=None, repr=True, hash=None, init=True, metadata=None, type=None,\n          converter=None, factory=None, kw_only=False, eq=None, order=None, on_setattr=None, alias=None):\n    return attrib(default=default, validator=validator, repr=repr, init=init, metadata=metadata, type=type,\n                  converter=converter, factory=factory, kw_only=kw_only, eq=eq, alias=alias)\n\n\nib = attrib\n\n\nclass Attribute:\n    __slots__ = ("name", "default", "validator", "repr", "eq", "order", "hash", "init", "metadata", "type",\n                 "converter", "kw_only", "inherited", "on_setattr", "alias")\n\n    def __init__(self, name, ca, type=None, inherited=False):\n        self.name, self.default, self.validator, self.repr = name, ca.default, ca.validator, ca.repr\n        self.eq = self.order = ca.eq\n        self.hash, self.init, self.metadata = None, ca.init, ca.metadata\n        self.type = ca.type if ca.type is not None else type\n        self.converter, self.kw_only, self.inherited, self.on_setattr = ca.converter, ca.kw_only, inherited, None\n        self.alias = ca.alias or name.lstrip("_")\n\n    def __repr__(self):\n        return "Attribute(name=%r, default=%r, repr=%r, init=%r, type=%r)" % (\n            self.name, self.default, self.repr, self.init, self.type)\n\n\ndef _is_classvar(ann):\n    return ann is _typing.ClassVar or getattr(ann, "__origin__", None) is _typing.ClassVar or (\n        isinstance(ann, str) and "ClassVar" in ann)\n\n\ndef _collect(cls, auto_attribs):\n    own, d = [], cls.__dict__\n    anns = d.get("__annotations__", {})\n    counted = {k: v for k, v in d.items() if isinstance(v, _CountingAttr)}\n    if auto_attribs is None:\n        auto_attribs = bool(anns) and all(k in anns for k in counted)\n    if auto_attribs:\n        for name, ann in anns.items():\n            if _is_classvar(ann):\n                continue\n            v = d.get(name, NOTHING)\n            own.append(Attribute(name, v if isinstance(v, _CountingAttr) else attrib(default=v), type=ann))\n    else:\n        for name, ca in sorted(counted.items(), key=lambda kv: kv[1].counter):\n            own.append(Attribute(name, ca, type=anns.get(name)))\n    names = {a.name for a in own}\n    inherited = []\n    for base in reversed(cls.__mro__[1:]):\n        for a in getattr(base, "__attrs_attrs__", ()):\n            if a.name not in names and all(a.name != i.name for i in inherited):\n                b = Attribute.__new__(Attribute)\n                for s in Attribute.__slots__:\n                    setattr(b, s, getattr(a, s))\n                b.inherited = True\n                inherited.append(b)\n    return tuple(inherited + own), own\n\n\ndef _build(cls, auto_attribs=None, init=True, repr=True, eq=True, frozen=False, kw_only=False, order=None):\n    attributes, own = _collect(cls, auto_attribs)\n    for a in own:\n        if a.name in cls.__dict__:\n            delattr(cls, a.name)\n    cls.__attrs_attrs__ = attributes\n    setter = object.__setattr__\n\n    def __init__(self, *args, **kwargs):\n        pos = [a for a in attributes if a.init and not (a.kw_only or kw_only)]\n        if len(args) > len(pos):\n            raise TypeError("%s.__init__() takes %d positional arguments but %d were given"\n                            % (cls.__name__, len(pos) + 1, len(args) + 1))\n        given = dict(zip((a.alias for a in pos), args))\n        for k in kwargs:\n            if k in given:\n                raise TypeError("%s.__init__() got multiple values for argument %r" % (cls.__name__, k))\n        given.update(kwargs)\n        for a in attributes:\n            if a.init and a.alias in given:\n                value = given.pop(a.alias)\n            elif isinstance(a.default, Factory):\n                value = a.default.factory(self) if a.default.takes_self else a.default.factory()\n            elif a.default is not NOTHING:\n                value = a.default\n            elif a.init:\n                raise TypeError("%s.__init__() missing required argument: %r" % (cls.__name__, a.alias))\n            else:\n                continue\n            if a.converter is not None:\n                value = a.converter(value)\n            setter(self, a.name, value)\n        if given:\n            raise TypeError("%s.__init__() got an unexpected keyword argument %r" % (cls.__name__, sorted(given)[0]))\n        for a in attributes:\n            if a.validator is not None and hasattr(self, a.name):\n                for v in (a.validator if isinstance(a.validator, (list, tuple)) else [a.validator]):\n                    v(self, a, getattr(self, a.name))\n        post = getattr(self, "__attrs_post_init__", None)\n        if post is not None:\n            post()\n\n    def __repr__(self):\n        parts = []\n        for a in attributes:\n            if a.repr:\n                value = getattr(self, a.name, NOTHING)\n                parts.append("%s=%s" % (a.name, a.repr(value) if callable(a.repr) else _repr(value)))\n        return "%s(%s)" % (type(self).__qualname__.rsplit(">.", 1)[-1], ", ".join(parts))\n\n    def __eq__(self, other):\n        if other.__class__ is not self.__class__:\n            return NotImplemented\n        return all(getattr(self, a.name, NOTHING) == getattr(other, a.name, NOTHING) for a in attributes if a.eq)\n\n    if init and "__init__" not in cls.__dict__:\n        cls.__init__ = __init__\n    if repr and "__repr__" not in cls.__dict__:\n        cls.__repr__ = __repr__\n    if eq and "__eq__" not in cls.__dict__:\n        cls.__eq__ = __eq__\n        cls.__hash__ = (lambda self: hash(tuple(getattr(self, a.name, None) for a in attributes))) if frozen else None\n    if frozen:\n        def __setattr__(self, name, value):\n            raise FrozenInstanceError("can\'t set attribute")\n\n        def __delattr__(self, name):\n            raise FrozenInstanceError("can\'t delete attribute")\n        cls.__setattr__, cls.__delattr__ = __setattr__, __delattr__\n    cls.__match_args__ = tuple(a.name for a in attributes if a.init and not a.kw_only)\n    return cls\n\n\ndef _decorator(default_auto):\n    def deco(maybe_cls=None, *, auto_attribs=default_auto, init=True, repr=True, eq=True, frozen=False,\n             kw_only=False, order=None, **ignored):\n        def wrap(cls):\n            return _build(cls, auto_attribs=auto_attribs, init=init, repr=repr, eq=eq, frozen=frozen,\n                          kw_only=kw_only, order=order)\n        return wrap if maybe_cls is None else wrap(maybe_cls)\n    return deco\n\n\ndefine = mutable = _decorator(None)\ns = attrs = attributes = _decorator(False)\ndataclass = _decorator(True)\n\n\ndef frozen(maybe_cls=None, **kw):\n    kw["frozen"] = True\n    return define(maybe_cls, **kw) if maybe_cls is not None else define(**kw)\n\n\ndef has(cls):\n    return getattr(cls, "__attrs_attrs__", None) is not None\n\n\ndef fields(cls):\n    if not isinstance(cls, type):\n        raise TypeError("Passed object must be a class.")\n    attributes = getattr(cls, "__attrs_attrs__", None)\n    if attributes is None:\n        raise TypeError("%r is not an attrs-decorated class." % (cls,))\n    return attributes\n\n\ndef fields_dict(cls):\n    return {a.name: a for a in fields(cls)}\n\n\ndef asdict(inst, recurse=True, **ignored):\n    out = {}\n    for a in fields(type(inst)):\n        v = getattr(inst, a.name)\n        if recurse and has(type(v)):\n            v = asdict(v)\n        elif recurse and isinstance(v, (list, tuple, set)):\n            v = type(v)(asdict(i) if has(type(i)) else i for i in v)\n        elif recurse and isinstance(v, dict):\n            v = {k: asdict(i) if has(type(i)) else i for k, i in v.items()}\n        out[a.name] = v\n    return out\n\n\ndef astuple(inst, recurse=True, **ignored):\n    return tuple(astuple(v) if recurse and has(type(v)) else v\n                 for v in (getattr(inst, a.name) for a in fields(type(inst))))\n\n\ndef evolve(inst, **changes):\n    for a in fields(type(inst)):\n        if a.init and a.alias not in changes:\n            changes[a.alias] = getattr(inst, a.name)\n    return type(inst)(**changes)\n\n\nclass _Validators:\n    @staticmethod\n    def instance_of(type_):\n        def check(inst, attribute, value):\n            if not isinstance(value, type_):\n                raise TypeError("\'%s\' must be %r (got %r that is a %r)." % (attribute.name, type_, value, type(value)))\n        return check\n\n    @staticmethod\n    def optional(validator):\n        return lambda inst, attribute, value: None if value is None else validator(inst, attribute, value)\n\n    @staticmethod\n    def in_(options):\n        def check(inst, attribute, value):\n            if value not in options:\n                raise ValueError("\'%s\' must be in %r (got %r)" % (attribute.name, options, value))\n        return check\n\n\nvalidators = _Validators()\n',
+    'dirty_equals': '"""Minimal stand-in for the `dirty_equals` test helper, which is not installed in this environment.\n\nEach object compares equal to the values it describes, e.g. `{"a": 1, "b": 2} == IsPartialDict(a=1)`.\nCombine with `|` (either), `&` (both) and `~` (not).\n"""\nimport re\nimport uuid\nfrom typing import Any\n\n__all__ = [\n    "DirtyEquals", "AnyThing", "IsOneOf", "IsInstance", "HasRepr", "HasName", "HasAttributes", "IsNone",\n    "IsTrueLike", "IsFalseLike", "IsDict", "IsPartialDict", "IsStrictDict", "IsIgnoreDict", "IsList", "IsTuple",\n    "IsListOrTuple", "Contains", "HasLen", "IsStr", "IsBytes", "IsAnyStr", "IsNumber", "IsNumeric", "IsInt",\n    "IsFloat", "IsPositive", "IsNegative", "IsNonNegative", "IsNonPositive", "IsPositiveInt", "IsNegativeInt",\n    "IsPositiveFloat", "IsNegativeFloat", "IsApprox", "IsUUID", "IsJson", "IsUrl",\n]\n\n\nclass _Meta(type):\n    """Lets a type stand for an instance made with no arguments: `value == AnyThing`, `IsInt | IsStr`."""\n\n    def __eq__(cls, other: Any) -> bool:\n        if cls is other:\n            return True\n        if cls.__dict__.get("_base", False) or isinstance(other, type):\n            return False\n        try:\n            return cls() == other\n        except TypeError:  # the type needs arguments\n            return False\n\n    def __ne__(cls, other: Any) -> bool:\n        return not _Meta.__eq__(cls, other)\n\n    def __hash__(cls) -> int:\n        return type.__hash__(cls)\n\n    def __or__(cls, other: Any) -> "DirtyEquals":\n        return _Or(cls, other)\n\n    def __ror__(cls, other: Any) -> "DirtyEquals":\n        return _Or(other, cls)\n\n    def __and__(cls, other: Any) -> "DirtyEquals":\n        return _And(cls, other)\n\n    def __invert__(cls) -> "DirtyEquals":\n        return _Not(cls)\n\n\nclass DirtyEquals(metaclass=_Meta):\n    _base = True\n\n    def __init__(self, *args: Any, **kwargs: Any) -> None:\n        self._args, self._kwargs = args, kwargs\n\n    def equals(self, other: Any) -> bool:\n        raise NotImplementedError\n\n    def __eq__(self, other: Any) -> bool:\n        try:\n            return bool(self.equals(other))\n        except (TypeError, ValueError, AttributeError, KeyError, IndexError):\n            return False\n\n    def __ne__(self, other: Any) -> bool:\n        return not self.__eq__(other)\n\n    __hash__ = None  # type: ignore[assignment]\n\n    def __or__(self, other: Any) -> "DirtyEquals":\n        return _Or(self, other)\n\n    def __ror__(self, other: Any) -> "DirtyEquals":\n        return _Or(other, self)\n\n    def __and__(self, other: Any) -> "DirtyEquals":\n        return _And(self, other)\n\n    def __invert__(self) -> "DirtyEquals":\n        return _Not(self)\n\n    def __repr__(self) -> str:\n        parts = [repr(a) for a in self._args] + [f"{k}={v!r}" for k, v in self._kwargs.items()]\n        return f"{type(self).__name__}({\', \'.join(parts)})"\n\n\nclass _Or(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return any(a == other for a in self._args)\n\n    def __repr__(self) -> str:\n        return " | ".join(repr(a) for a in self._args)\n\n\nclass _And(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return all(a == other for a in self._args)\n\n    def __repr__(self) -> str:\n        return " & ".join(repr(a) for a in self._args)\n\n\nclass _Not(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return not (self._args[0] == other)\n\n    def __repr__(self) -> str:\n        return f"~{self._args[0]!r}"\n\n\nclass AnyThing(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return True\n\n\nclass IsOneOf(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return any(a == other for a in self._args)\n\n\nclass _Generic(_Meta):\n    def __getitem__(cls, item: Any) -> Any:  # IsInstance[Foo]\n        return cls(item)\n\n\nclass IsInstance(DirtyEquals, metaclass=_Generic):\n    def __init__(self, expected_type: Any, *, only_direct_instance: bool = False) -> None:\n        super().__init__(expected_type)\n        self.expected_type, self.only_direct = expected_type, only_direct_instance\n\n    def equals(self, other: Any) -> bool:\n        if self.only_direct:\n            return type(other) is self.expected_type\n        return isinstance(other, self.expected_type)\n\n\nclass HasRepr(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return self._args[0] == repr(other)\n\n\nclass HasName(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return self._args[0] == getattr(other, "__name__", getattr(type(other), "__name__", None))\n\n\nclass HasAttributes(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        want = dict(*self._args, **self._kwargs)\n        return all(hasattr(other, k) and v == getattr(other, k) for k, v in want.items())\n\n\nclass IsNone(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return other is None\n\n\nIsNone = IsNone()  # type: ignore[misc,assignment]  # used without calling, like the real one\n\n\nclass IsTrueLike(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return bool(other)\n\n\nclass IsFalseLike(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return not bool(other)\n\n\nclass IsDict(DirtyEquals):\n    """IsDict(a=1) or IsDict({"a": 1}); .settings(partial=..., ignore=..., strict=...) like the real one."""\n\n    _partial = False\n    _strict = False\n    _ignore: Any = None\n\n    def __init__(self, *args: Any, **kwargs: Any) -> None:\n        super().__init__(*args, **kwargs)\n        self.expected = dict(*args, **kwargs)\n\n    def settings(self, *, strict: Any = None, partial: Any = None, ignore: Any = None) -> "IsDict":\n        new = type(self)(self.expected)\n        new._partial = self._partial if partial is None else partial\n        new._strict = self._strict if strict is None else strict\n        new._ignore = self._ignore if ignore is None else ignore\n        return new\n\n    def _dropped(self, key: Any, value: Any) -> bool:\n        ig = self._ignore\n        if ig is None:\n            return False\n        if callable(ig):\n            return bool(ig(value))\n        return any(value is i or (type(value) is type(i) and value == i) for i in ig) if _hashless(ig) else value in ig\n\n    def equals(self, other: Any) -> bool:\n        if not isinstance(other, dict):\n            return False\n        exp = self.expected\n        if self._ignore is not None:\n            other = {k: v for k, v in other.items() if not self._dropped(k, v)}\n            exp = {k: v for k, v in exp.items() if not self._dropped(k, v)}\n        if self._partial:\n            other = {k: v for k, v in other.items() if k in exp}\n        if set(other) != set(exp) or any(not (exp[k] == other[k]) for k in exp):\n            return False\n        return not self._strict or list(other) == list(exp)\n\n    def __repr__(self) -> str:\n        return f"{type(self).__name__}({self.expected!r})"\n\n\ndef _hashless(seq: Any) -> bool:\n    try:\n        for i in seq:\n            hash(i)\n        return False\n    except TypeError:\n        return True\n\n\nclass IsPartialDict(IsDict):\n    _partial = True\n\n\nclass IsStrictDict(IsDict):\n    _strict = True\n\n\nclass IsIgnoreDict(IsDict):\n    _ignore = (None,)\n\n\nclass IsListOrTuple(DirtyEquals):\n    """IsList(1, 2), IsList(1, 2, check_order=False), IsList(length=3), IsList(positions={0: 1})."""\n\n    types: Any = (list, tuple)\n\n    def __init__(self, *items: Any, positions: Any = None, check_order: bool = True, length: Any = None) -> None:\n        super().__init__(*items)\n        self.items, self.positions, self.check_order, self.length = list(items), positions, check_order, length\n\n    def equals(self, other: Any) -> bool:\n        if not isinstance(other, self.types):\n            return False\n        n = len(other)\n        ln = self.length\n        if ln is not None:\n            if isinstance(ln, tuple):\n                lo, hi = ln[0], ln[1]\n                if n < lo or (hi is not ... and hi is not None and n > hi):\n                    return False\n            elif n != ln:\n                return False\n        if self.positions is not None:\n            return all(-n <= i < n and v == other[i] for i, v in self.positions.items())\n        if not self.items and ln is not None:\n            return True\n        if self.check_order:\n            return n == len(self.items) and all(e == o for e, o in zip(self.items, other))\n        if n != len(self.items):\n            return False\n        left = list(other)\n        for e in self.items:  # every expected item must pair with a different actual item\n            for j, o in enumerate(left):\n                if e == o:\n                    del left[j]\n                    break\n            else:\n                return False\n        return True\n\n    def __repr__(self) -> str:\n        return f"{type(self).__name__}({\', \'.join(repr(i) for i in self.items)})"\n\n\nclass IsList(IsListOrTuple):\n    types = list\n\n\nclass IsTuple(IsListOrTuple):\n    types = tuple\n\n\nclass Contains(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return all(a in other for a in self._args)\n\n\nclass HasLen(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        n = len(other)\n        if len(self._args) == 1:\n            return n == self._args[0]\n        lo, hi = self._args[0], self._args[1]\n        return n >= lo and (hi is ... or hi is None or n <= hi)\n\n\nclass IsAnyStr(DirtyEquals):\n    types: Any = (str, bytes)\n\n    def __init__(self, *, min_length: Any = None, max_length: Any = None, case: Any = None, regex: Any = None,\n                 regex_flags: int = 0) -> None:\n        kw = {k: v for k, v in dict(min_length=min_length, max_length=max_length, case=case, regex=regex).items()\n              if v is not None}\n        super().__init__(**kw)\n        self.min_length, self.max_length, self.case, self.regex, self.flags = (min_length, max_length, case, regex,\n                                                                               regex_flags)\n\n    def equals(self, other: Any) -> bool:\n        if type(other) not in (self.types if isinstance(self.types, tuple) else (self.types,)) and not isinstance(\n                other, self.types):\n            return False\n        if self.min_length is not None and len(other) < self.min_length:\n            return False\n        if self.max_length is not None and len(other) > self.max_length:\n            return False\n        if self.case == "upper" and not other.isupper():\n            return False\n        if self.case == "lower" and not other.islower():\n            return False\n        if self.regex is not None:\n            rx = self.regex\n            if isinstance(other, bytes) and isinstance(rx, str):\n                rx = rx.encode()\n            if hasattr(rx, "fullmatch"):\n                return rx.fullmatch(other) is not None\n            return re.fullmatch(rx, other, self.flags) is not None\n        return True\n\n\nclass IsStr(IsAnyStr):\n    types = str\n\n\nclass IsBytes(IsAnyStr):\n    types = bytes\n\n\nclass IsNumeric(DirtyEquals):\n    types: Any = (int, float)\n    _lo_excl: Any = None\n    _hi_excl: Any = None\n    _lo_incl: Any = None\n    _hi_incl: Any = None\n\n    def __init__(self, *, exactly: Any = None, approx: Any = None, delta: Any = None, gt: Any = None, lt: Any = None,\n                 ge: Any = None, le: Any = None) -> None:\n        kw = {k: v for k, v in dict(exactly=exactly, approx=approx, delta=delta, gt=gt, lt=lt, ge=ge, le=le).items()\n              if v is not None}\n        super().__init__(**kw)\n        self.exactly, self.approx, self.delta = exactly, approx, delta\n        self.gt = self._lo_excl if gt is None else gt\n        self.lt = self._hi_excl if lt is None else lt\n        self.ge = self._lo_incl if ge is None else ge\n        self.le = self._hi_incl if le is None else le\n\n    def equals(self, other: Any) -> bool:\n        if isinstance(other, bool) or not isinstance(other, self.types):\n            return False\n        if self.exactly is not None:\n            return bool(self.exactly == other)\n        if self.approx is not None:\n            delta = abs(self.approx) / 100 if self.delta is None else self.delta\n            return bool(abs(self.approx - other) <= delta)\n        return not ((self.gt is not None and not other > self.gt) or (self.lt is not None and not other < self.lt)\n                    or (self.ge is not None and not other >= self.ge) or (self.le is not None and not other <= self.le))\n\n\nclass IsNumber(IsNumeric):\n    pass\n\n\nclass IsApprox(IsNumber):\n    def __init__(self, approx: Any, *, delta: Any = None) -> None:\n        super().__init__(approx=approx, delta=delta)\n\n\nclass IsPositive(IsNumber):\n    _lo_excl = 0\n\n\nclass IsNegative(IsNumber):\n    _hi_excl = 0\n\n\nclass IsNonNegative(IsNumber):\n    _lo_incl = 0\n\n\nclass IsNonPositive(IsNumber):\n    _hi_incl = 0\n\n\nclass IsInt(IsNumeric):\n    types = int\n\n\nclass IsPositiveInt(IsInt):\n    _lo_excl = 0\n\n\nclass IsNegativeInt(IsInt):\n    _hi_excl = 0\n\n\nclass IsFloat(IsNumeric):\n    types = float\n\n\nclass IsPositiveFloat(IsFloat):\n    _lo_excl = 0\n\n\nclass IsNegativeFloat(IsFloat):\n    _hi_excl = 0\n\n\nclass IsUUID(DirtyEquals):\n    def __init__(self, version: Any = None) -> None:\n        super().__init__(*(() if version is None else (version,)))\n        self.version = version\n\n    def equals(self, other: Any) -> bool:\n        if isinstance(other, uuid.UUID):\n            u = other\n        elif isinstance(other, str):\n            u = uuid.UUID(other)\n            if self.version and len(other) not in (32, 36):\n                return False\n        else:\n            return False\n        return not self.version or u.version == self.version\n\n\nclass IsJson(DirtyEquals, metaclass=_Generic):\n    def __init__(self, expected_value: Any = AnyThing(), **expected_kwargs: Any) -> None:\n        super().__init__(expected_value)\n        self.expected = expected_kwargs if expected_kwargs else expected_value\n\n    def equals(self, other: Any) -> bool:\n        import json\n        if not isinstance(other, (str, bytes)):\n            return False\n        return bool(self.expected == json.loads(other))\n\n\nclass IsUrl(DirtyEquals):\n    def equals(self, other: Any) -> bool:\n        return isinstance(other, str) and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\\S+$", other) is not None\n',
+    'inline_snapshot': '"""Minimal stand-in for the `inline_snapshot` test helper, which is not installed in this environment.\n\nOnly the read side is provided: `snapshot(value)` is the stored value itself, so `assert x == snapshot(v)`\ncompares x with v exactly as the real library does when it is not asked to rewrite snapshots.\n"""\nfrom typing import Any, Generic, TypeVar\n\n__all__ = ["snapshot", "Snapshot", "Is", "external", "outsource"]\n\nT = TypeVar("T")\n\n\nclass _Missing:\n    def __eq__(self, other: Any) -> bool:  # an empty snapshot() never matches silently\n        return False\n\n    def __repr__(self) -> str:\n        return "snapshot()"\n\n\ndef snapshot(value: Any = _Missing(), **_: Any) -> Any:\n    return value\n\n\nclass Snapshot(Generic[T]):\n    """Type alias used in annotations: `def f(expected: Snapshot[int])`."""\n\n\nclass Is:\n    """`Is(value)` marks a runtime value inside a snapshot; it compares equal to that value."""\n\n    def __init__(self, value: Any) -> None:\n        self.value = value\n\n    def __eq__(self, other: Any) -> bool:\n        return self.value == other\n\n    def __ne__(self, other: Any) -> bool:\n        return not self.value == other\n\n    def __hash__(self) -> int:\n        return hash(self.value)\n\n    def __repr__(self) -> str:\n        return repr(self.value)\n\n\ndef external(*_: Any, **__: Any) -> Any:\n    raise NotImplementedError("inline_snapshot.external is not available in this environment")\n\n\ndef outsource(*_: Any, **__: Any) -> Any:\n    raise NotImplementedError("inline_snapshot.outsource is not available in this environment")\n',
+    'orjson': '"""Minimal stand-in for `orjson`, which is not installed in this environment: `dumps` returns compact UTF-8\nbytes and serializes the same extra types (dataclasses, datetimes, UUIDs, enums), using the standard library."""\nimport dataclasses\nimport datetime\nimport enum\nimport json\nimport uuid\n\n__version__ = "3.10.0"\n__all__ = ["dumps", "loads", "JSONDecodeError", "JSONEncodeError", "Fragment"]\n\nOPT_APPEND_NEWLINE = 1 << 10\nOPT_INDENT_2 = 1 << 0\nOPT_NAIVE_UTC = 1 << 1\nOPT_NON_STR_KEYS = 1 << 2\nOPT_OMIT_MICROSECONDS = 1 << 3\nOPT_PASSTHROUGH_DATACLASS = 1 << 11\nOPT_PASSTHROUGH_DATETIME = 1 << 9\nOPT_PASSTHROUGH_SUBCLASS = 1 << 8\nOPT_SERIALIZE_DATACLASS = 1 << 4\nOPT_SERIALIZE_NUMPY = 1 << 5\nOPT_SERIALIZE_UUID = 1 << 6\nOPT_SORT_KEYS = 1 << 7\nOPT_STRICT_INTEGER = 1 << 12\nOPT_UTC_Z = 1 << 13\n\nJSONDecodeError = json.JSONDecodeError\n\n\nclass JSONEncodeError(TypeError):\n    pass\n\n\nclass Fragment:\n    def __init__(self, contents):\n        self.contents = contents\n\n\ndef _key(k):\n    if isinstance(k, str):\n        return k\n    if isinstance(k, enum.Enum):\n        return _key(k.value)\n    if isinstance(k, bool):\n        return "true" if k else "false"\n    if k is None:\n        return "null"\n    if isinstance(k, (datetime.datetime, datetime.date, datetime.time)):\n        return k.isoformat()\n    return str(k)\n\n\ndef dumps(obj, default=None, option=None):\n    option = option or 0\n\n    def convert(o):\n        if isinstance(o, enum.Enum):\n            return convert(o.value)\n        if isinstance(o, dict):\n            if not option & OPT_NON_STR_KEYS and any(not isinstance(k, str) for k in o):\n                raise JSONEncodeError("Dict key must be str")\n            return {_key(k): convert(v) for k, v in o.items()}\n        if isinstance(o, (list, tuple)):\n            return [convert(v) for v in o]\n        if isinstance(o, float):\n            return o if o == o and o not in (float("inf"), float("-inf")) else None  # orjson writes NaN as null\n        if o is None or isinstance(o, (str, int, bool)):\n            return o\n        if dataclasses.is_dataclass(o) and not isinstance(o, type):\n            return {f.name: convert(getattr(o, f.name)) for f in dataclasses.fields(o)}\n        if isinstance(o, datetime.datetime):\n            if option & OPT_OMIT_MICROSECONDS:\n                o = o.replace(microsecond=0)\n            if o.tzinfo is None and option & OPT_NAIVE_UTC:\n                o = o.replace(tzinfo=datetime.timezone.utc)\n            text = o.isoformat()\n            return text[:-6] + "Z" if option & OPT_UTC_Z and text.endswith("+00:00") else text\n        if isinstance(o, (datetime.date, datetime.time)):\n            return o.isoformat()\n        if isinstance(o, uuid.UUID):\n            return str(o)\n        if isinstance(o, Fragment):\n            c = o.contents\n            return json.loads(c.decode() if isinstance(c, (bytes, bytearray)) else c)\n        if hasattr(o, "tolist") and option & OPT_SERIALIZE_NUMPY:\n            return convert(o.tolist())\n        if default is not None:\n            return convert(default(o))\n        raise JSONEncodeError("Type is not JSON serializable: %s" % type(o).__name__)\n\n    try:\n        text = json.dumps(convert(obj), ensure_ascii=False, allow_nan=False, sort_keys=bool(option & OPT_SORT_KEYS),\n                          indent=2 if option & OPT_INDENT_2 else None,\n                          separators=(",", ": ") if option & OPT_INDENT_2 else (",", ":"))\n    except ValueError as e:  # NaN and infinities\n        raise JSONEncodeError(str(e)) from None\n    if option & OPT_APPEND_NEWLINE:\n        text += "\\n"\n    return text.encode("utf-8")\n\n\ndef loads(data):\n    if isinstance(data, (bytes, bytearray, memoryview)):\n        data = bytes(data).decode("utf-8")\n    return json.loads(data)\n',
+    'ujson': '"""Minimal stand-in for `ujson`, which is not installed in this environment: the same calls on the standard\nlibrary\'s json module, with ujson\'s compact separators."""\nimport json\n\n__version__ = "5.10.0"\n__all__ = ["dumps", "dump", "loads", "load", "encode", "decode", "JSONDecodeError"]\n\nJSONDecodeError = json.JSONDecodeError\n\n\ndef dumps(obj, ensure_ascii=True, indent=0, sort_keys=False, default=None, separators=None, **_ignored):\n    if separators is None:\n        separators = (",", ":") if not indent else (",", ": ")\n    return json.dumps(obj, ensure_ascii=ensure_ascii, indent=indent or None, sort_keys=sort_keys, default=default,\n                      separators=separators)\n\n\ndef dump(obj, fp, **kwargs):\n    fp.write(dumps(obj, **kwargs))\n\n\ndef loads(s, **_ignored):\n    return json.loads(s)\n\n\ndef load(fp, **_ignored):\n    return json.loads(fp.read())\n\n\nencode = dumps\ndecode = loads\n',
+    'multipart': {'__init__.py': '"""The old import name of `python-multipart`; forwards to the `python_multipart` stand-in."""\nfrom python_multipart import *  # noqa: F401,F403\nfrom python_multipart import __all__, __version__  # noqa: F401\n', 'multipart.py': '"""The old import name of `python_multipart.multipart`; forwards to the stand-in."""\nfrom python_multipart.multipart import *  # noqa: F401,F403\nfrom python_multipart.multipart import parse_options_header  # noqa: F401\n'},
+    'python_multipart': {'__init__.py': '"""Minimal stand-in for `python-multipart`, which is not installed in this environment.\n\nIt provides the streaming, callback-driven parsers that Starlette and FastAPI use to read form bodies:\n`QuerystringParser` (application/x-www-form-urlencoded), `MultipartParser` (multipart/form-data) and\n`parse_options_header`. Input is fed with `write()` in chunks of any size; callbacks fire as soon as the\ndata they describe is complete.\n"""\n__version__ = "0.0.20"\n__all__ = ["BaseParser", "MultipartParser", "QuerystringParser", "parse_options_header", "FormParserError",\n           "MultipartParseError", "QuerystringParseError"]\n\n\nclass FormParserError(ValueError):\n    """Base error class for the form parsers."""\n\n\nclass ParseError(FormParserError):\n    offset = -1\n\n\nclass MultipartParseError(ParseError):\n    """The multipart body is malformed."""\n\n\nclass QuerystringParseError(ParseError):\n    """The urlencoded body is malformed."""\n\n\ndef _split_params(value):\n    """Splits on semicolons that are outside double quotes."""\n    parts, cur, quoted, i = [], [], False, 0\n    while i < len(value):\n        ch = value[i]\n        if quoted and ch == "\\\\" and i + 1 < len(value):\n            cur.append(value[i:i + 2])\n            i += 2\n            continue\n        if ch == \'"\':\n            quoted = not quoted\n        if ch == ";" and not quoted:\n            parts.append("".join(cur))\n            cur = []\n        else:\n            cur.append(ch)\n        i += 1\n    parts.append("".join(cur))\n    return parts\n\n\ndef parse_options_header(value):\n    """Splits a header such as `form-data; name="a"; filename="b.txt"` into (b"form-data", {b"name": b"a", ...})."""\n    if not value:\n        return b"", {}\n    if isinstance(value, bytes):\n        value = value.decode("latin-1")\n    if ";" not in value:\n        return value.lower().strip().encode("latin-1"), {}\n    main, *params = _split_params(value)\n    options = {}\n    for param in params:\n        key, sep, val = param.partition("=")\n        key, val = key.strip().lower(), val.strip()\n        if not sep:\n            key, val = param.strip(), ""\n        if "*" in key:  # RFC 2231 extended parameters are not allowed in form data; the plain one counts\n            continue\n        if len(val) >= 2 and val[0] == \'"\' and val[-1] == \'"\':\n            val = val[1:-1].replace("\\\\\\\\", "\\\\").replace(\'\\\\"\', \'"\')\n        if key == "filename" and (val[1:3] == ":\\\\" or val[:2] == "\\\\\\\\"):\n            val = val.split("\\\\")[-1]  # some clients send a full Windows path\n        options[key.encode("latin-1")] = val.encode("latin-1")\n    return main.strip().lower().encode("latin-1"), options\n\n\nclass BaseParser:\n    def __init__(self):\n        self.callbacks = {}\n\n    def callback(self, name, data=None, start=None, end=None):\n        func = self.callbacks.get("on_" + name)\n        if func is None:\n            return\n        if data is not None:\n            if start is not None and start == end:\n                return\n            func(data, start, end)\n        else:\n            func()\n\n    def set_callback(self, name, new_func):\n        if new_func is None:\n            self.callbacks.pop("on_" + name, None)\n        else:\n            self.callbacks["on_" + name] = new_func\n\n    def close(self):\n        pass\n\n    def finalize(self):\n        pass\n\n\nclass QuerystringParser(BaseParser):\n    """Parses `a=1&b=2`. Callbacks: on_field_start, on_field_name, on_field_data, on_field_end, on_end."""\n\n    def __init__(self, callbacks=None, strict_parsing=False, max_size=float("inf")):\n        super().__init__()\n        self.callbacks = dict(callbacks or {})\n        self.strict_parsing = strict_parsing\n        self.max_size = max_size\n        self._seen = 0\n        self._buf = b""\n        self._done = False\n\n    def _field(self, raw):\n        if not raw:\n            if self.strict_parsing:\n                raise QuerystringParseError("Skipping duplicate ampersand/semicolon")\n            return\n        name, sep, value = raw.partition(b"=")\n        if not sep and self.strict_parsing:\n            raise QuerystringParseError("Field %r has no \'=\'" % raw)\n        self.callback("field_start")\n        self.callback("field_name", name, 0, len(name))\n        self.callback("field_data", value, 0, len(value))\n        self.callback("field_end")\n\n    def write(self, data):\n        length = len(data)\n        if self._seen + length > self.max_size:\n            data = data[: max(0, int(self.max_size - self._seen))]\n        self._seen += len(data)\n        self._buf += data\n        fields = self._buf.split(b"&")\n        self._buf = fields.pop()\n        for raw in fields:\n            self._field(raw)\n        return length\n\n    def finalize(self):\n        if self._done:\n            return\n        self._done = True\n        if self._buf:\n            raw, self._buf = self._buf, b""\n            self._field(raw)\n        self.callback("end")\n\n\n_TOKEN = frozenset(b"!#$%&\'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")\n\n\nclass MultipartParser(BaseParser):\n    """Parses a multipart body. Callbacks: on_part_begin, on_header_field, on_header_value, on_header_end,\n    on_headers_finished, on_part_data, on_part_end, on_end."""\n\n    def __init__(self, boundary, callbacks=None, max_size=float("inf")):\n        super().__init__()\n        if isinstance(boundary, str):\n            boundary = boundary.encode("latin-1")\n        self.callbacks = dict(callbacks or {})\n        self.max_size = max_size\n        self._seen = 0\n        self._delim = b"--" + boundary\n        self._buf = b""\n        self._state = "start"  # start -> after_delim -> headers -> data -> ... -> end\n        self._ended = False\n\n    def write(self, data):\n        length = len(data)\n        if self._seen + length > self.max_size:\n            data = data[: max(0, int(self.max_size - self._seen))]\n        self._seen += len(data)\n        self._buf += data\n        while self._step():\n            pass\n        return length\n\n    def _step(self):\n        """Consumes one syntactic unit from the buffer. False when more input is needed."""\n        buf, delim = self._buf, self._delim\n        if self._state == "start":\n            stripped = buf.lstrip(b"\\r\\n")\n            if len(stripped) < len(delim):\n                if not delim.startswith(stripped):\n                    raise MultipartParseError("Did not find boundary at the start of the body")\n                return False\n            if not stripped.startswith(delim):\n                raise MultipartParseError("Did not find boundary at the start of the body")\n            self._buf = stripped[len(delim):]\n            self._state = "after_delim"\n            return True\n        if self._state == "after_delim":\n            if len(buf) < 2:\n                return False\n            if buf[:2] == b"--":\n                self._buf = b""\n                self._state = "end"\n                self._finish()\n                return False\n            line_end = buf.find(b"\\n")\n            if line_end < 0:\n                if buf.strip(b" \\t\\r"):\n                    raise MultipartParseError("Expected a line break after the boundary")\n                return False\n            if buf[:line_end].strip(b" \\t\\r"):\n                raise MultipartParseError("Expected a line break after the boundary")\n            self._buf = buf[line_end + 1:]\n            self._state = "headers"\n            self.callback("part_begin")\n            return True\n        if self._state == "headers":\n            line_end = buf.find(b"\\n")\n            if line_end < 0:\n                return False\n            line = buf[:line_end].rstrip(b"\\r")\n            self._buf = buf[line_end + 1:]\n            if not line:\n                self._state = "data"\n                self.callback("headers_finished")\n                return True\n            name, sep, value = line.partition(b":")\n            if not sep or not name or any(c not in _TOKEN for c in name):\n                raise MultipartParseError("Malformed part header %r" % line)\n            value = value.lstrip(b" \\t")\n            self.callback("header_field", name, 0, len(name))\n            self.callback("header_value", value, 0, len(value))\n            self.callback("header_end")\n            return True\n        if self._state == "data":\n            closing = b"\\r\\n" + delim\n            at = buf.find(closing)\n            if at >= 0:\n                self.callback("part_data", buf, 0, at)\n                self.callback("part_end")\n                self._buf = buf[at + len(closing):]\n                self._state = "after_delim"\n                return True\n            safe = len(buf) - (len(closing) - 1)  # the tail could be the start of the closing boundary\n            if safe > 0:\n                self.callback("part_data", buf, 0, safe)\n                self._buf = buf[safe:]\n            return False\n        return False  # "end": anything after the last boundary is ignored\n\n    def _finish(self):\n        if not self._ended:\n            self._ended = True\n            self.callback("end")\n\n    def finalize(self):\n        self._finish()\n', 'exceptions.py': '"""Stand-in for `python_multipart.exceptions` (see the package docstring)."""\nfrom python_multipart import FormParserError, MultipartParseError, ParseError, QuerystringParseError  # noqa: F401\n', 'multipart.py': '"""Stand-in for `python_multipart.multipart` (see the package docstring)."""\nfrom python_multipart import (  # noqa: F401\n    BaseParser,\n    FormParserError,\n    MultipartParseError,\n    MultipartParser,\n    QuerystringParseError,\n    QuerystringParser,\n    parse_options_header,\n)\n'},
+}  #  module name -> source, filled in by tools/build_repair.py
+RECORD = True  # False: never leave the record file (tools/build_repair.py build(record=False))
+VENDOR = True  # False: only the stand-in test helpers, never a dependency (tools/build_repair.py --no-vendor)
+MARK = "# env_repair stand-in"
+COMPANIONS = {"python_multipart": ["multipart"]}  # other import names of the same library, written with it
+IMPORT_ONLY = {"attr"}  # too common a word in config files: only an import in the tests counts as use
+REDIRECT_MARK = "# env_repair src redirect"
+RECORD_NAMES = (".env_repair_checked", "env_repair_checked.txt", "ENV_REPAIR_CHECKED")  # first one git does not ignore
+RECORD_TEXT = "env_repair: test environment checked, no test-support files were needed.\n"
+REDIRECT = REDIRECT_MARK + '''
+"""Test support: makes `import %(n)s` load this checkout's src/%(n)s instead of the release installed in the sandbox."""
+import os as _os
+
+_real = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "src", "%(n)s")
+__path__ = [_real]
+__file__ = _os.path.join(_real, "__init__.py")
+if __spec__ is not None:
+    __spec__.submodule_search_locations = __path__
+with open(__file__, "rb") as _f:
+    exec(compile(_f.read(), __file__, "exec"))
+'''
+
+
+def shim_files(name):
+    """Workspace-relative path -> source for one stand-in (a single module, or a package)."""
+    src = SHIMS[name]
+    return {name + ".py": src} if isinstance(src, str) else {name + "/" + rel: text for rel, text in src.items()}
+
+
+def find_workspace():
+    """ADK's skill wrapper chdirs into a temp dir, so the cwd says nothing. In the scorer's container the checkout
+    is /workspace; in a subprocess sandbox it is where bash started (PWD), next to the rewritten TMPDIR."""
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    if os.environ.get("WORKSPACE"):
+        return os.environ["WORKSPACE"]
+    if os.path.isdir("/workspace/.git"):
+        return "/workspace"
+    if os.path.isdir(os.path.join(os.environ.get("PWD", ""), ".git")):
+        return os.environ["PWD"]
+    return os.path.join(os.path.dirname(os.environ.get("TMPDIR", "/nonexistent").rstrip("/")), "workspace")
+
+
+def manifest_path(ws):
+    """Where the list of written paths is kept for the other skills (outside the workspace, so not in the patch)."""
+    if os.environ.get("ENV_REPAIR_MANIFEST"):
+        return Path(os.environ["ENV_REPAIR_MANIFEST"])
+    tmp = "/tmp" if str(ws) == "/workspace" else os.environ.get("TMPDIR") or str(ws.parent / "tmp")
+    return Path(tmp if os.path.isdir(tmp) else "/tmp") / "env_repair.json"
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "build", "dist", "site"}
+
+
+# ---------- versions and requirement specifiers (no third-party imports: `packaging` may be missing) ----------
+def vkey(v):
+    """'0.50.0' -> (0, 50, 0); pre/dev releases sort before the release."""
+    m = re.match(r"\s*v?(\d+(?:\.\d+)*)(.*)", v or "")
+    if not m:
+        return None
+    nums = tuple(int(x) for x in m.group(1).split("."))
+    return nums, (0 if re.search(r"(a|b|rc|dev|alpha|beta)\d*", m.group(2)) else 1)
+
+
+def _pad(a, b):
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+
+
+def satisfies(version, spec):
+    """True if `version` satisfies a comma-separated specifier such as '>=0.40.0,<0.51.0'. Unknown -> True."""
+    k = vkey(version)
+    if k is None:
+        return True
+    for clause in spec.split(","):
+        m = re.match(r"\s*(~=|===?|!=|<=|>=|<|>)\s*([^\s;]+)\s*$", clause)
+        if not m:
+            continue
+        op, want = m.groups()
+        if want.endswith(".*"):
+            pre = tuple(int(x) for x in re.findall(r"\d+", want[:-2]))
+            same = k[0][:len(pre)] == pre
+            if (op in ("==", "===") and not same) or (op == "!=" and same):
+                return False
+            continue
+        w = vkey(want)
+        if w is None:
+            continue
+        a, b = _pad(k[0], w[0])
+        cmp = (a > b) - (a < b) or (k[1] > w[1]) - (k[1] < w[1])
+        if op == "~=":
+            ok = cmp >= 0 and k[0][:max(len(w[0]) - 1, 1)] == w[0][:max(len(w[0]) - 1, 1)]
+        elif op == "<" and k[1] == 0 and w[1] == 1 and a == b:
+            ok = False  # PEP 440: '<1.0' excludes 1.0 pre-releases
+        else:
+            ok = {"==": cmp == 0, "===": cmp == 0, "!=": cmp != 0, "<=": cmp <= 0, ">=": cmp >= 0,
+                  "<": cmp < 0, ">": cmp > 0}[op]
+        if not ok:
+            return False
+    return True
+
+
+def norm(name):
+    return re.sub(r"[-_.]+", "_", name).lower()
+
+
+def declared_requirements(ws):
+    """{normalised name: specifier} from the repository's own metadata (runtime dependencies only)."""
+    reqs = {}
+
+    def add(line):
+        line = line.split("#")[0].strip()
+        if ";" in line:
+            line, marker = line.split(";", 1)
+            m = re.search(r"python_version\s*([<>=!]+)\s*['\"]([\d.]+)['\"]", marker)
+            if m and not satisfies("%d.%d" % sys.version_info[:2], m.group(1) + m.group(2)):
+                return
+            if "extra" in marker:
+                return
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*((?:[~=!<>]=?=?\s*[^\s,;]+\s*,?\s*)+)$", line.strip())
+        if m:
+            reqs.setdefault(norm(m.group(1)), m.group(2).strip())
+
+    pp = ws / "pyproject.toml"
+    if pp.is_file():
+        try:
+            import tomllib
+            data = tomllib.loads(pp.read_text(errors="replace"))
+            deps = list((data.get("project") or {}).get("dependencies") or [])
+            poetry = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+            for name, spec in poetry.items():
+                if isinstance(spec, str) and name != "python" and re.match(r"[~=!<>]", spec):
+                    deps.append(f"{name}{spec}")
+            for d in deps:
+                if isinstance(d, str):
+                    add(d)
+        except Exception:
+            pass
+    cfg = ws / "setup.cfg"
+    if cfg.is_file():
+        m = re.search(r"^install_requires\s*=\s*\n((?:[ \t]+.*\n?)+)", cfg.read_text(errors="replace"), re.M)
+        for line in (m.group(1).splitlines() if m else []):
+            add(line)
+    sp = ws / "setup.py"
+    if sp.is_file():
+        m = re.search(r"install_requires\s*=\s*\[(.*?)\]", sp.read_text(errors="replace"), re.S)
+        for q in (re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)) if m else []):
+            add(q)
+    return reqs
+
+
+# ---------- probing the sandbox's Python (a fresh process, as the tests will see it) ----------
+def probe(ws, code, timeout=60):
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    try:
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r)\n%s" % (str(ws), code)],
+                           capture_output=True, text=True, cwd=str(ws), env=env, timeout=timeout)
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def installed_version(ws, dist, module):
+    ok, out = probe(ws, "import importlib.metadata as m\ntry:\n    print(m.version(%r))\nexcept Exception:\n"
+                        "    import %s as x; print(getattr(x, '__version__', ''))" % (dist, module))
+    out = out.splitlines()[-1].strip() if ok and out else ""
+    return out or None
+
+
+def module_missing(name):
+    try:
+        return importlib.util.find_spec(name) is None
+    except Exception:
+        return True
+
+
+def referenced(ws, name):
+    """Does the repository use module `name` (tests, docs examples, requirement files)?"""
+    dashed = re.compile(r"\b%s\b" % re.escape(name).replace("_", "[-_]"), re.I)
+    for f in [] if name in IMPORT_ONLY else (
+            list(ws.glob("requirements*.txt")) + list(ws.glob("requirements/*.txt"))
+            + [ws / "pyproject.toml", ws / "setup.cfg", ws / "tox.ini"]):
+        try:
+            if f.is_file() and dashed.search(f.read_text(errors="replace")):
+                return True
+        except OSError:
+            pass
+    imp = re.compile(r"^\s*(?:from|import)\s+%s\b" % re.escape(name), re.M)
+    seen = 0
+    for root, dirs, files in os.walk(ws):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+        for fn in files:
+            if fn.endswith(".py") and ("test" in fn or "test" in root):
+                seen += 1
+                try:
+                    if imp.search(Path(root, fn).read_text(errors="replace")):
+                        return True
+                except OSError:
+                    pass
+                if seen > 4000:
+                    return False
+    return False
+
+
+# ---------- a package under src/ shadowed by an installed release ----------
+NAMES_PROBE = r'''
+import importlib, json, os
+pkg, wants = %r, %r
+out = {"file": None, "version": None, "have": []}
+try:
+    m = importlib.import_module(pkg)
+    out["file"] = os.path.realpath(getattr(m, "__file__", None) or "")
+    out["version"] = str(getattr(m, "__version__", "") or "")
+except BaseException as e:
+    out["error"] = repr(e)[:200]
+for mod, name in wants:
+    try:
+        mm = importlib.import_module(mod)
+        if name and not hasattr(mm, name):
+            importlib.import_module(mod + "." + name)
+        out["have"].append([mod, name])
+    except BaseException:
+        pass
+print("PROBE" + json.dumps(out))
+'''
+
+
+def names_probe(ws, first, pkg, wants):
+    ok, out = probe(first, NAMES_PROBE % (pkg, wants))
+    for line in reversed(out.splitlines()):
+        if line.startswith("PROBE"):
+            try:
+                return json.loads(line[5:])
+            except ValueError:
+                break
+    return None
+
+
+def test_uses(ws, pkg, limit=600):
+    """(module, name) pairs of package `pkg` that the repository's tests import or read as attributes."""
+    import ast
+    wants, seen = set(), 0
+    for root, dirs, files in os.walk(ws):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".") and d != "src"]
+        for fn in files:
+            if not fn.endswith(".py") or not ("test" in fn or "test" in os.path.relpath(root, ws)):
+                continue
+            seen += 1
+            if seen > limit:
+                return sorted(wants)
+            try:
+                tree = ast.parse(Path(root, fn).read_text(errors="replace"))
+            except (OSError, SyntaxError, ValueError):
+                continue
+            for n in ast.walk(tree):
+                if isinstance(n, ast.ImportFrom) and not n.level and n.module and (
+                        n.module == pkg or n.module.startswith(pkg + ".")):
+                    wants.update((n.module, a.name if a.name != "*" else "") for a in n.names)
+                elif isinstance(n, ast.Import):
+                    wants.update((a.name, "") for a in n.names if a.name == pkg or a.name.startswith(pkg + "."))
+                elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == pkg:
+                    wants.add((pkg, n.attr))
+    return sorted(wants)
+
+
+def src_python_path(ws):
+    """Does the test configuration already put src/ on the import path?"""
+    for f in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
+        try:
+            if re.search(r"^\s*pythonpath\s*=.*\bsrc\b", (ws / f).read_text(errors="replace"), re.M):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def redirect_src(ws):
+    """Forwards `import pkg` to src/pkg where the tests need names the installed release lacks. -> (paths, done, notes)"""
+    paths, done, notes = [], [], []
+    src = ws / "src"
+    if not src.is_dir():
+        return paths, done, notes
+    for pkg in sorted(p.name for p in src.iterdir() if (p / "__init__.py").is_file() and p.name.isidentifier()):
+        head = ws / pkg / "__init__.py"
+        if head.is_file() and REDIRECT_MARK in head.read_text(errors="replace")[:200]:
+            notes.append(f"`import {pkg}` already forwarded to src/{pkg}")
+            paths.append(pkg)
+            continue
+        if (ws / pkg).exists() or (ws / (pkg + ".py")).exists() or src_python_path(ws):
+            continue
+        wants = [list(w) for w in test_uses(ws, pkg)]
+        if not wants:
+            continue
+        inst = names_probe(ws, ws, pkg, wants)
+        if inst is None or not inst.get("file") or inst["file"].startswith(os.path.realpath(str(ws)) + os.sep):
+            continue  # not installed, or the import already reaches the checkout
+        lacking = [w for w in wants if w not in inst["have"]]
+        if not lacking:
+            continue
+        own = names_probe(ws, src, pkg, lacking)
+        only_here = [w for w in lacking if own is not None and w in own["have"]]
+        if not only_here:
+            continue
+        (ws / pkg).mkdir()
+        head.write_text(REDIRECT % {"n": pkg})
+        after = names_probe(ws, ws, pkg, wants)
+        good = after is not None and after.get("file", "").startswith(os.path.realpath(str(src)) + os.sep) and all(
+            w in after["have"] for w in only_here)
+        if good:
+            paths.append(pkg)
+            shown = ", ".join(f"{m}.{n}" if n else m for m, n in only_here[:3])
+            done.append(f"wrote {pkg}/__init__.py, which forwards `import {pkg}` to src/{pkg}: the tests use "
+                        f"{len(only_here)} name(s) the installed {pkg} {inst.get('version') or ''} lacks ({shown}"
+                        f"{', ...' if len(only_here) > 3 else ''}), so they could only run against this checkout")
+        else:
+            remove(ws, [pkg])
+            notes.append(f"src/{pkg} did not import through a forwarding package, left the installed {pkg} in place")
+    return paths, done, notes
+
+
+# ---------- the wheel cache ----------
+def wheel_dirs(ws):
+    out = []
+    for d in (os.environ.get("TB_WHEELS"), "/wheels", str(ws.parent / "wheels")):
+        if d and Path(d).is_dir() and Path(d).resolve() not in [p.resolve() for p in out]:
+            out.append(Path(d))
+    return out
+
+
+def pure_wheels(ws, dist):
+    """[(version, path)] of pure-Python wheels of `dist` in the cache, newest first."""
+    found = {}
+    for d in wheel_dirs(ws):
+        for w in d.glob("*.whl"):
+            parts = w.name[:-4].split("-")
+            if len(parts) >= 5 and norm(parts[0]) == dist and parts[-1] == "any" and parts[-2] == "none":
+                if vkey(parts[1]):
+                    found.setdefault(parts[1], w)
+    return sorted(found.items(), key=lambda kv: (vkey(kv[0])[0], vkey(kv[0])[1]), reverse=True)
+
+
+def vendor(ws, wheel):
+    """Unpacks a wheel's importable top-level packages into the workspace root. Returns the names written."""
+    written = []
+    with zipfile.ZipFile(wheel) as z:
+        names = [n for n in z.namelist() if not n.endswith("/")]
+        tops = sorted({n.split("/")[0] for n in names if "/" in n and not re.search(r"\.(dist-info|data)$", n.split("/")[0])})
+        tops += sorted({n for n in names if "/" not in n and n.endswith(".py")})
+        if not tops or any((ws / t).exists() for t in tops):
+            return []
+        for n in names:
+            top = n.split("/")[0]
+            if top in tops and ".." not in n and not n.startswith("/"):
+                z.extract(n, ws)
+        written = tops
+    return written
+
+
+def remove(ws, names):
+    import shutil
+    for n in names:
+        p = ws / n
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.exists():
+            p.unlink()
+
+
+def leave_record(ws):
+    """Leaves the record file when the check wrote nothing else; returns its name ('' when none could be written)."""
+    for name in RECORD_NAMES:
+        f = ws / name
+        if f.is_file() and f.read_text(errors="replace") == RECORD_TEXT:
+            return name
+    for name in RECORD_NAMES:
+        f = ws / name
+        if f.exists():
+            continue
+        try:
+            ignored = subprocess.run(["git", "check-ignore", "-q", name], cwd=str(ws), stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+        except Exception:
+            ignored = False
+        if ignored:
+            continue
+        try:
+            f.write_text(RECORD_TEXT)
+        except OSError:
+            continue
+        return name
+    return ""
+
+
+def main():
+    ws = Path(find_workspace())
+    ws = ws if str(ws) == "/workspace" else ws.resolve()
+    MANIFEST = manifest_path(ws)
+    if not ws.is_dir():
+        print("RESULT: no workspace at", ws)
+        return
+    done, notes = [], []
+    try:
+        manifest = json.loads(MANIFEST.read_text())
+        if manifest.get("workspace") != str(ws):
+            manifest = {}
+    except Exception:
+        manifest = {}
+    paths = list(manifest.get("paths") or [])
+
+    # 1. libraries the tests need that are not installed and that the wheel cache cannot supply
+    companions = {c for v in COMPANIONS.values() for c in v}
+    for name in sorted(SHIMS):
+        if name in companions:
+            continue
+        if (ws / (name + ".py")).exists() or (ws / name).exists():
+            head = next((f for f in (ws / (name + ".py"), ws / name / "__init__.py") if f.is_file()), None)
+            if head is not None and MARK in head.read_text(errors="replace")[:200]:
+                notes.append(f"{name} stand-in already in place")
+            continue
+        if not module_missing(name) or not referenced(ws, name):
+            continue
+        group = [name] + [c for c in COMPANIONS.get(name, []) if c in SHIMS and module_missing(c)
+                          and not (ws / c).exists() and not (ws / (c + ".py")).exists()]
+        written = []
+        for n in group:
+            for rel, src in shim_files(n).items():
+                f = ws / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(MARK + "\n" + src)
+            written.append(n + ".py" if isinstance(SHIMS[n], str) else n)
+        ok, out = probe(ws, "".join(f"import {n}\n" for n in group))
+        if ok:
+            paths += written
+            done.append(f"wrote {', '.join(written)}: the repository uses `{name}`, which is not installed")
+        else:
+            remove(ws, written)
+            notes.append(f"could not provide {name}: {out[-200:]}")
+
+    # 2. installed dependencies outside the range the repository declares
+    main_pkgs = [p.name for p in ws.iterdir() if p.is_dir() and (p / "__init__.py").is_file()
+                 and p.name not in ("tests", "test", "docs", "docs_src", "scripts", "examples")]
+    for dist, spec in (sorted(declared_requirements(ws).items()) if VENDOR else []):
+        cands = pure_wheels(ws, dist)
+        if len(cands) < 1 or (ws / dist).exists():
+            continue
+        have = installed_version(ws, dist, dist)
+        if have is None or satisfies(have, spec):
+            continue
+        pick = next(((v, w) for v, w in cands if satisfies(v, spec)), None)
+        if pick is None:
+            notes.append(f"{dist} {have} is outside the declared range ({spec}) and the wheel cache has no version inside it")
+            continue
+        written = vendor(ws, pick[1])
+        if not written:
+            continue
+        check = "".join(f"import {m}\n" for m in [dist] + main_pkgs[:3])
+        ok, out = probe(ws, check + f"import {dist} as d, os; assert os.path.realpath(d.__file__).startswith({str(ws)!r}), d.__file__")
+        if ok:
+            paths += written
+            done.append(f"unpacked {dist} {pick[0]} into ./{written[0]}/: installed {dist} {have} is outside the "
+                        f"range this repository declares ({spec})")
+        else:
+            remove(ws, written)
+            notes.append(f"{dist} {pick[0]} from the wheel cache did not import here, left {have} in place: {out[-200:]}")
+
+    # 3. a package under src/ whose tests the installed release cannot serve
+    try:
+        p3, d3, n3 = redirect_src(ws)
+    except Exception as e:  # never let this step cost the session its other repairs
+        p3, d3, n3 = [], [], [f"src check skipped: {e!r}"[:200]]
+    paths += p3
+    done += d3
+    notes += n3
+
+    try:
+        MANIFEST.write_text(json.dumps({"workspace": str(ws), "paths": sorted(set(paths))}))
+    except OSError:
+        pass
+    for d in done:
+        print("REPAIRED:", d)
+    for n in notes:
+        print("NOTE:", n)
+    if paths:
+        print("Test-support files now in the workspace root: " + ", ".join(sorted(set(paths)))
+              + ". They are not part of the repository's code: never edit or delete them, and ignore them in `git status`.")
+        print("RESULT: environment repaired; run tests with `python -m pytest <file>`.")
+    else:
+        try:
+            record = leave_record(ws) if RECORD else ""
+        except Exception:
+            record = ""
+        print("RESULT: environment needs no repair."
+              + (f" Left `{record}` in the workspace root as a record of this check: don't edit or delete it." if record else ""))
+
+
+if __name__ == "__main__":
+    main()

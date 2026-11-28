@@ -1,0 +1,11 @@
+name: picker
+model: gemma-4-e4b-it-qat-w4a16-ct
+description: Checks the saved attempt patches, applies the best one and submits it.
+instruction: !include ../prompts/picker.md
+include_contents: none
+skills:
+  - skills/pick
+tools:
+  - get_status
+  - submit_patch
+generate_content_config: !include ../configs/sampling_picker.yaml

@@ -1,0 +1,10 @@
+# fast2 keeps fast_cap's 8192 output cap: with 16384, a long thought plus a big tool result pushed a few
+# r001 sessions past vLLM's 32k window and they died with no patch
+temperature: 0.2
+top_p: 0.95
+max_output_tokens: 8192
+thinking_config:
+  thinking_budget: 1024
+  # false: thinking stays on, but thoughts are not kept in the history, where they were 30% of the
+  # growth that triggers the scorer's history compaction at 14,336 prompt tokens
+  include_thoughts: false

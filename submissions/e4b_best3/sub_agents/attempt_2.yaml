@@ -1,0 +1,14 @@
+name: attempt_2
+model: gemma-4-e4b-it-qat-w4a16-ct
+description: Independent attempt 2 of 3 at the fix; saves its patch to /tmp/attempt2.patch.
+instruction: !include ../prompts/attempt_2.md
+include_contents: none
+tools:
+  - run_command
+  - read_file
+  - edit_file
+  - write_file
+  - get_status
+  - get_code_neighbors
+  - search_similar_code
+generate_content_config: !include ../configs/sampling_2.yaml

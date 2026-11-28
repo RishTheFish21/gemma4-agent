@@ -1,0 +1,331 @@
+{
+ "gaps": {
+  "15": {
+   "tasks": 109,
+   "a": 0.2936,
+   "b": 0.2294,
+   "gap": -0.0642,
+   "ci95": [
+    -0.1468,
+    0.0092
+   ],
+   "only_a": 13,
+   "only_b": 6,
+   "p": 0.1671
+  },
+  "30": {
+   "tasks": 109,
+   "a": 0.3624,
+   "b": 0.3532,
+   "gap": -0.0092,
+   "ci95": [
+    -0.0642,
+    0.0459
+   ],
+   "only_a": 12,
+   "only_b": 11,
+   "p": 1.0
+  },
+  "60": {
+   "tasks": 109,
+   "a": 0.367,
+   "b": 0.4404,
+   "gap": 0.0734,
+   "ci95": [
+    0.0092,
+    0.1376
+   ],
+   "only_a": 3,
+   "only_b": 11,
+   "p": 0.0574
+  },
+  "no limit": {
+   "tasks": 109,
+   "a": 0.3486,
+   "b": 0.4587,
+   "gap": 0.1101,
+   "ci95": [
+    0.0459,
+    0.1835
+   ],
+   "only_a": 2,
+   "only_b": 14,
+   "p": 0.0042
+  }
+ },
+ "timeouts": {
+  "v50n_lb_tps15_official_s1": {
+   "tasks": 109,
+   "timeouts": 26,
+   "timeout_share": 0.239,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 14,
+   "median_tool_calls": 27
+  },
+  "sample_lb_tps15_official_s1": {
+   "tasks": 109,
+   "timeouts": 82,
+   "timeout_share": 0.752,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 65,
+   "median_tool_calls": 13
+  },
+  "v50n_lb_tps30_official_s1": {
+   "tasks": 109,
+   "timeouts": 6,
+   "timeout_share": 0.055,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 4,
+   "median_tool_calls": 30
+  },
+  "v50n_lb_tps30_official_s2": {
+   "tasks": 109,
+   "timeouts": 1,
+   "timeout_share": 0.009,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 1,
+   "median_tool_calls": 29
+  },
+  "sample_lb_tps30_official_s1": {
+   "tasks": 109,
+   "timeouts": 62,
+   "timeout_share": 0.569,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 45,
+   "median_tool_calls": 20
+  },
+  "sample_lb_tps30_official_s2": {
+   "tasks": 109,
+   "timeouts": 57,
+   "timeout_share": 0.523,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 35,
+   "median_tool_calls": 18
+  },
+  "v50n_lb_tps60_official_s1": {
+   "tasks": 109,
+   "timeouts": 0,
+   "timeout_share": 0.0,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 0,
+   "median_tool_calls": 31
+  },
+  "sample_lb_tps60_official_s1": {
+   "tasks": 109,
+   "timeouts": 27,
+   "timeout_share": 0.248,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 16,
+   "median_tool_calls": 22
+  },
+  "v50n_official_s1": {
+   "tasks": 109,
+   "timeouts": 0,
+   "timeout_share": 0.0,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 0,
+   "median_tool_calls": 31
+  },
+  "sample_official_s1": {
+   "tasks": 109,
+   "timeouts": 1,
+   "timeout_share": 0.009,
+   "resolved_after_timeout": 0,
+   "no_library_edit": 1,
+   "median_tool_calls": 25
+  }
+ },
+ "ablations": {
+  "reference, thinking off": {
+   "vs_reference_30": {
+    "tasks": 109,
+    "a": 0.3532,
+    "b": 0.3394,
+    "gap": -0.0138,
+    "ci95": [
+     -0.0734,
+     0.0459
+    ],
+    "only_a": 10,
+    "only_b": 9,
+    "p": 1.0
+   },
+   "vs_tuned_30": {
+    "tasks": 109,
+    "a": 0.3624,
+    "b": 0.3394,
+    "gap": -0.0229,
+    "ci95": [
+     -0.0826,
+     0.0367
+    ],
+    "only_a": 12,
+    "only_b": 7,
+    "p": 0.3593
+   },
+   "timeouts": {
+    "tasks": 109,
+    "timeouts": 6,
+    "timeout_share": 0.055,
+    "resolved_after_timeout": 0,
+    "no_library_edit": 2,
+    "median_tool_calls": 23
+   }
+  },
+  "reference + deadline rule": {
+   "vs_reference_30": {
+    "tasks": 109,
+    "a": 0.3532,
+    "b": 0.3303,
+    "gap": -0.0229,
+    "ci95": [
+     -0.0872,
+     0.0413
+    ],
+    "only_a": 11,
+    "only_b": 10,
+    "p": 1.0
+   },
+   "vs_tuned_30": {
+    "tasks": 109,
+    "a": 0.3624,
+    "b": 0.3303,
+    "gap": -0.0321,
+    "ci95": [
+     -0.0963,
+     0.0321
+    ],
+    "only_a": 13,
+    "only_b": 8,
+    "p": 0.3833
+   },
+   "timeouts": {
+    "tasks": 109,
+    "timeouts": 61,
+    "timeout_share": 0.56,
+    "resolved_after_timeout": 0,
+    "no_library_edit": 37,
+    "median_tool_calls": 19
+   }
+  }
+ },
+ "interaction_gee": {
+  "coef_per_doubling": 0.313,
+  "odds_ratio_per_doubling": 1.37,
+  "ci95_or": [
+   1.09,
+   1.71
+  ],
+  "p": 0.0059,
+  "rows": 872
+ },
+ "interaction_permutation": {
+  "tasks": 109,
+  "statistic": 0.1376,
+  "p": 0.0031,
+  "permutations": 20000
+ },
+ "thinking_within_reference": {
+  "gaps_on_minus_off": {
+   "no limit": {
+    "tasks": 109,
+    "a": 0.3486,
+    "b": 0.4587,
+    "gap": 0.1101,
+    "ci95": [
+     0.0459,
+     0.1835
+    ],
+    "only_a": 2,
+    "only_b": 14,
+    "p": 0.0042,
+    "timeouts_off": {
+     "tasks": 109,
+     "timeouts": 0,
+     "timeout_share": 0.0,
+     "resolved_after_timeout": 0,
+     "no_library_edit": 0,
+     "median_tool_calls": 22
+    }
+   },
+   "60": {
+    "tasks": 109,
+    "a": 0.3394,
+    "b": 0.4404,
+    "gap": 0.1009,
+    "ci95": [
+     0.0367,
+     0.1743
+    ],
+    "only_a": 2,
+    "only_b": 13,
+    "p": 0.0074,
+    "timeouts_off": {
+     "tasks": 109,
+     "timeouts": 13,
+     "timeout_share": 0.119,
+     "resolved_after_timeout": 0,
+     "no_library_edit": 7,
+     "median_tool_calls": 21
+    }
+   },
+   "30": {
+    "tasks": 109,
+    "a": 0.3394,
+    "b": 0.3532,
+    "gap": 0.0138,
+    "ci95": [
+     -0.0413,
+     0.0734
+    ],
+    "only_a": 9,
+    "only_b": 10,
+    "p": 1.0,
+    "timeouts_off": {
+     "tasks": 109,
+     "timeouts": 6,
+     "timeout_share": 0.055,
+     "resolved_after_timeout": 0,
+     "no_library_edit": 2,
+     "median_tool_calls": 23
+    }
+   },
+   "15": {
+    "tasks": 109,
+    "a": 0.2752,
+    "b": 0.2294,
+    "gap": -0.0459,
+    "ci95": [
+     -0.1284,
+     0.0275
+    ],
+    "only_a": 12,
+    "only_b": 7,
+    "p": 0.3593,
+    "timeouts_off": {
+     "tasks": 109,
+     "timeouts": 30,
+     "timeout_share": 0.275,
+     "resolved_after_timeout": 0,
+     "no_library_edit": 13,
+     "median_tool_calls": 19
+    }
+   }
+  },
+  "interaction_gee": {
+   "odds_ratio_per_doubling": 1.39,
+   "ci95_or": [
+    1.1,
+    1.74
+   ],
+   "p": 0.005,
+   "rows": 763
+  },
+  "interaction_permutation": {
+   "tasks": 109,
+   "statistic": 0.1468,
+   "p": 0.0017,
+   "permutations": 20000
+  }
+ }
+}

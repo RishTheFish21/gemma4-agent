@@ -1,0 +1,6 @@
+Budget-Fit single agent, unchanged files from the public Kaggle notebook
+"Gemma 4 Agent: Budget-Fit Single Agent" by Wilmer E. Henao (verracodeguacas), Apache 2.0:
+https://www.kaggle.com/code/verracodeguacas/gemma-4-agent-budget-fit-single-agent
+Public repeated draws of these exact files (Dariush Afshar's census, Oct 22 - Nov 11): mean 10.0 of 58 over ten
+draws, single-draw SD 1.56 tasks.
+This NOTICE file is not part of any bundle built from the folder.

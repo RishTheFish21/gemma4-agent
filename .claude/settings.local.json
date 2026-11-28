@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(tools/pod_gate.sh:*)",
+      "Bash(.venv/bin/python -I tools/kaggle_gate.py:*)"
+    ]
+  }
+}

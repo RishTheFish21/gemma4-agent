@@ -1,0 +1,10 @@
+# e4b_verify: same as e4b_base except max_tool_calls 32 (was 24), to make room for the diff check, the
+# behaviour run and the always-on test run. r002 traces: E4B used about 10 of 24 calls and 2 of 5 minutes,
+# and no session hit a limit, so the extra calls fit in the same 5 minutes.
+# 240 s because the hidden test run inherits this number (verification.py runs pytest with
+# command_timeout_seconds, which config.py fills from timeout_seconds).
+evaluation:
+  timeout_seconds: 240
+  max_tool_calls: 32
+  max_time_minutes: 5
+  max_turns: 100

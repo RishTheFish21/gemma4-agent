@@ -1,0 +1,32 @@
+.venv/
+models/
+data/
+runs/
+*.zip
+__pycache__/
+docker/ctx/wheels/
+dist/
+.venv-stock/
+
+# secrets - never commit
+*.env
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+.kaggle/
+access_token
+
+# large artifacts
+*.whl
+
+# live-competition exploit - kept OFF github
+disclosure/
+
+# model weights / binaries - not source (keep these on HF/releases, not git)
+*.safetensors
+*.bin
+*.gguf
+*.pt
+*.pth
+*.ckpt
