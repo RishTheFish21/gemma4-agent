@@ -43,7 +43,7 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
             setup_baseline_commit(sb, sid, "baseline")
             info = {}
             if kind != "fix":
-                info["stdout"] = "CAP" if kind == "control" else "GOLD"
+                info["stdout"] = info["head"] = "CAP" if kind == "control" else "GOLD"
                 info["patch_bytes"] = 0
                 return "", info
             sb._host_path(sid, "/tmp/fix_from_wheel.py").write_text(SKILL)
@@ -57,7 +57,9 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
                    f"WHEEL_FIX_STATE={out.resolve()}/state-{sid}.json "
                    f"WHEEL_FIX_PATCH={out.resolve()}/patch-{sid}.patch ")
             r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
-            info["stdout"] = ((r.stdout or "") + (r.stderr or ""))[-600:]
+            out_text = (r.stdout or "") + (r.stderr or "")
+            info["stdout"] = out_text[-600:]
+            info["head"] = (out_text.splitlines() or [""])[0][:120]
             info["files_before"] = len((sb.exec(sid, "cd /workspace && git diff --name-only").stdout or "").split())
             sb.exec(sid, "cd /workspace && git add -N .")
             sb.exec(sid, "cd /workspace && (git diff --binary _swegemma_baseline 2>/dev/null "
@@ -77,7 +79,7 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
             info = {}
             try:
                 diff, info = await asyncio.to_thread(session, task, kind, snap, base, pp)
-                agent_patch = diff if kind == "fix" else ""
+                agent_patch = diff if kind == "fix" else (task.patch if kind == "gold" else "")
                 r = await verify_task(sb, cfg, task, snap, base_snapshot_path=base, patch_path=pp,
                                       agent_patch=agent_patch, start_time=t0)
                 row = {"instance_id": task.instance_id, "kind": kind, "resolved": bool(r.resolved),
@@ -90,7 +92,7 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
         rows.append(row)
         ok = row["resolved"] == (kind != "control")
         print(f"{'ok ' if ok else 'BAD'} {kind:<7} {task.instance_id:<24} resolved={row['resolved']} "
-              f"bytes={row.get('patch_bytes')} {row['seconds']}s {row['stdout'][:60]!r}", flush=True)
+              f"bytes={row.get('patch_bytes')} {row['seconds']}s {row.get('head', '')[:60]!r}", flush=True)
 
     await asyncio.gather(*(one(t, k) for t in tasks for k in kinds))
     (out / "wheel_fix_check.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -99,18 +101,19 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
         return [r for r in rows if r["kind"] == kind and (not only or r["instance_id"] in set(only))]
 
     gold_bad = {r["instance_id"] for r in rows if r["kind"] == "gold" and not r["resolved"]}
+    has_gold = any(r["kind"] == "gold" for r in rows)
     fix = res("fix", [i for i in {r["instance_id"] for r in rows} if i not in gold_bad])
     summary = {
         "tasks": len(tasks),
         "gold_resolved": sum(r["resolved"] for r in rows if r["kind"] == "gold"),
         "ungradable": sorted(gold_bad),
-        "gradable": len({r["instance_id"] for r in rows} - gold_bad),
+        "gradable": len({r["instance_id"] for r in rows} - gold_bad) if has_gold else None,
         "fix_resolved": sum(r["resolved"] for r in fix),
-        "fix_hit": sum(1 for r in fix if str(r.get("stdout", "")).startswith("HIT")),
-        "fix_miss": sum(1 for r in fix if str(r.get("stdout", "")).startswith("MISS")),
+        "fix_hit": sum(1 for r in fix if str(r.get("head", "")).startswith("HIT")),
+        "fix_miss": sum(1 for r in fix if str(r.get("head", "")).startswith("MISS")),
         "fix_failed": sorted(r["instance_id"] for r in fix if not r["resolved"]),
         "fix_failed_hit": sorted(r["instance_id"] for r in fix
-                                 if str(r.get("stdout", "")).startswith("HIT") and not r["resolved"]),
+                                 if str(r.get("head", "")).startswith("HIT") and not r["resolved"]),
         "control_resolved": sum(r["resolved"] for r in rows if r["kind"] == "control"),
     }
     (out / "wheel_fix_summary.json").write_text(json.dumps(summary, indent=2))
@@ -129,10 +132,13 @@ if __name__ == "__main__":
     ap.add_argument("--docker-dir", type=Path, default=None)
     ap.add_argument("--sandbox-dir", type=Path, required=True)
     ap.add_argument("--ids", nargs="*", default=[])
+    ap.add_argument("--ids-from", type=Path, default=None)
     ap.add_argument("--kinds", nargs="*", default=list(KINDS), choices=list(KINDS))
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--out", type=Path, default=Path("runs/wheel_fix"))
     a = ap.parse_args()
+    if a.ids_from:
+        a.ids = json.loads(a.ids_from.read_text())
     logging.basicConfig(level=logging.WARNING)
     os.environ["KAGGLE_SANDBOX_DIR"] = str(a.sandbox_dir.resolve())
     py = prepare_image_python(a.wheels, a.docker_dir)

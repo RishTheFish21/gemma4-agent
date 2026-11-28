@@ -1965,3 +1965,16 @@ The run cost 8.1 GPU quota hours (20.46 to 28.55 used; about 4 per arm against t
     `pub_bf_env6`.
 
 
+
+- **Nov 28 — wheel-fix skill screened locally on 39 rich tasks (CPU, nothing built or submitted).**
+  - Change to `fix_from_wheel.py` (both bundle copies): hunks scored by rarity of the issue names in the package,
+    hunks over 40 changed lines dropped, hunks naming nothing from the issue dropped, `MIN_SCORE` 1.0, test timeout 45 s.
+  - `kaggle/wheel_fix_check.py`: HIT/MISS now read from the first output line (`head`); the tail-600 read missed
+    every HIT with a long patch. **Gold rows were grading an empty patch**; they now apply `task.patch`.
+  - screen1 (old scoring): 2/39 resolved, ~20 tasks got the same 9.4 KB `cell_len` hunk. screen2/3 (new): **7/39
+    resolved**, 30 HIT, 9 MISS, the cluster is gone. `gold1`: 38/39 gradable (`rich_3472` needs `attr`). On the 38:
+    29 HIT, 7 resolved, **22 hits applied a patch that does not resolve**. `rich_4075` went from resolved to MISS
+    (its issue has only common words). Only rich 15.0.0 is in the wheels, so the diff spans 14.0-13.4 -> 15.0, not
+    one release.
+  - Not measured: what the agent scores with the skill (a wrong hit leaves a wrong patch in front of it), other
+    repos, and whether the scorer has these wheels. Harness prompt forbids looking outside `/workspace` (line 212).

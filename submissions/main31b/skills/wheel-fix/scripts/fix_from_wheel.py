@@ -5,7 +5,7 @@ Old side = newest release <= checkout version (not the newest wheel), so the del
 release wide. Hunks must name something from the issue. Applied patch must import and must
 not newly break the changed module's tests, else hunks are dropped or the tree is reverted.
 """
-import difflib, json, os, re, subprocess, sys, zipfile
+import collections, difflib, json, math, os, re, subprocess, sys, zipfile
 
 REPO = os.environ.get("WHEEL_FIX_REPO", "/workspace")
 STATE = os.environ.get("WHEEL_FIX_STATE", "/tmp/wheel_fix_state.json")
@@ -14,8 +14,8 @@ WHEEL_DIRS = [d for d in (os.environ.get("WHEEL_FIX_WHEELS"), "/wheels",
                           "/kaggle/input/competitions/gemma-4-developer-agent/wheels") if d]
 CAP = 6
 MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE = 2, 4, 40, 2
-MIN_HITS, MIN_SCORE = 1, 2.0
-TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "75"))
+MIN_HITS, MIN_SCORE = 1, 1.0
+TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "45"))
 NOISE = re.compile(r"__version__|changelog|^\s*#|^\s*$")
 
 def norm(p): return p.lower().replace("_", "-")
@@ -107,6 +107,12 @@ if not names:   # no issue names given: fall back to the repo's own test vocabul
     names = toks("".join(open(os.path.join(REPO, t), errors="replace").read() for t in tests))
     if not names: print("MISS no-names"); sys.exit(0)
 
+# rarity weight: a name used all over the package says little about which hunk is the fix
+_count = collections.Counter(
+    t.lower() for r in src
+    for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", open(os.path.join(REPO, r), errors="replace").read()))
+W = {t: 1.0 / (1.0 + math.log(1.0 + _count[t])) for t in names}
+
 def read_member(z, tail):
     c = sorted((n for n in z.namelist() if n.endswith(".py")
                 and (n == tail or n.endswith("/" + tail))), key=len)
@@ -148,8 +154,11 @@ for bv in newer[:3]:
         if key(rem) == key(add): continue
         at = toks("".join(add))
         hit = at & names
-        s = 3.0 * len(hit) + 0.5 * min(len(at - allsrc), 3) - 0.04 * (len(rem) + len(add))
-        if os.path.basename(rel)[:-3].lower() in names: s += 2.0
+        if not hit and not (toks("".join(rem)) & names): continue
+        n = len(rem) + len(add)
+        if n > MAX_LINES: continue
+        s = min(4.0 * sum(W.get(t, 0.5) for t in hit), 6.0) - 0.08 * n
+        if os.path.basename(rel)[:-3].lower() in names: s += 1.5
         if not exists: s -= 1.0
         scored.append((s, len(hit), rel, head, body))
     if not scored: continue
