@@ -34,7 +34,7 @@ from collections import defaultdict
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HERE = os.path.join(ROOT, "disclosure")
 WHEELS = os.path.join(ROOT, "data/competition/wheels")
-TASKS = os.path.join(ROOT, "data/freshswe/tasks.jsonl")
+TASKS = os.path.join(ROOT, "data/competition/tasks.jsonl")
 
 # ============================================================================
 # PART A -- how much of each gold fix is already present in the installed wheel
