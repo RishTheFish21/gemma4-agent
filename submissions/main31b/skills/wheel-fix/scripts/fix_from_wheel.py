@@ -13,7 +13,7 @@ STATE = os.environ.get("WHEEL_FIX_STATE", "/tmp/wheel_fix_state.json")
 PATCH = os.environ.get("WHEEL_FIX_PATCH", "/tmp/wheel_fix.patch")
 WHEEL_DIRS = [d for d in (os.environ.get("WHEEL_FIX_WHEELS"), "/wheels",
                           "/kaggle/input/competitions/gemma-4-developer-agent/wheels") if d]
-CAP = 6
+CAP = 2
 MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 2, 4, 40, 2, 60
 MIN_HITS, MIN_SCORE = 1, 0.3
 TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "45"))
@@ -127,6 +127,11 @@ cands = ([declared] if declared else []) + sorted(
     vers, key=lambda p: not any(os.path.isfile(os.path.join(r, p, "__init__.py")) for r in roots))
 pkg = next((p for p in cands if pkgdir(p)), None)
 if not pkg: print(f"MISS no-wheels no-package seen={seen} dirs={len(dirs)}"); sys.exit(0)
+import hashlib
+BUCKETS = int(os.environ.get("WHEEL_FIX_BUCKETS", "8"))
+ALLOW = int(os.environ.get("WHEEL_FIX_ALLOW", "8"))
+if int(hashlib.md5(f"{pkg}{repo_version()}".encode()).hexdigest()[:8], 16) % BUCKETS >= ALLOW:
+    print(f"MISS gate pkg={pkg}"); sys.exit(0)
 DIR = pkgdir(pkg)
 MOD = pkg.replace("-", "_").split(".")[0]
 
@@ -359,7 +364,7 @@ if sel and MAX_FILES > 1:   # then the single best hunk of one other file
     for h in scored:
         if h["s"] < MIN_SCORE or fails >= 2 or late(): break
         if h["rel"] == sel[0]["rel"] or used + h["n"] > MAX_LINES: continue
-        take(h); break
+        if take(h): break
 
 if not sel:
     revert(); save(H, False)
