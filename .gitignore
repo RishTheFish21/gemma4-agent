@@ -21,7 +21,7 @@ access_token
 *.whl
 
 # live-competition exploit - kept OFF github
-disclosure/
+
 
 # model weights / binaries - not source (keep these on HF/releases, not git)
 *.safetensors

@@ -1,0 +1,15 @@
+{
+ "leaked90": 84,
+ "leaked50": 104,
+ "tasks": 663,
+ "N_teams": 7022,
+ "date": "2026-11-28",
+ "cutoffs": {
+  "gold": 24,
+  "silver": 351,
+  "bronze": 702
+ },
+ "baseline_score": 0.18,
+ "safe_silver": 0.22,
+ "silver_crowd": 153
+}
