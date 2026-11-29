@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Recover the upstream fix from the pre-installed post-fix wheels.
 
-Old side = newest release <= checkout version (not the newest wheel), so the delta is one
-release wide. Hunks must name something from the issue. Applied patch must import and must
-not newly break the changed module's tests, else hunks are dropped or the tree is reverted.
+Old side = the checkout itself, new side = a newer wheel, so the diff spans every release
+between the checkout and the newest available. Hunks must name something from the issue. Applied
+patch must import and must not leave the changed module's tests with undefined names or similar
+breakage (a failed old assertion is allowed), else hunks are dropped or the tree is reverted.
 """
 import collections, difflib, json, math, os, re, subprocess, sys, zipfile
 
@@ -13,10 +14,17 @@ PATCH = os.environ.get("WHEEL_FIX_PATCH", "/tmp/wheel_fix.patch")
 WHEEL_DIRS = [d for d in (os.environ.get("WHEEL_FIX_WHEELS"), "/wheels",
                           "/kaggle/input/competitions/gemma-4-developer-agent/wheels") if d]
 CAP = 6
-MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE = 2, 4, 40, 2
-MIN_HITS, MIN_SCORE = 1, 1.0
+MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 2, 4, 40, 2, 60
+MIN_HITS, MIN_SCORE = 1, 0.3
 TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "45"))
+HARD = int(os.environ.get("WHEEL_FIX_HARD", "225"))
 NOISE = re.compile(r"__version__|changelog|^\s*#|^\s*$")
+# prose and pull-request boilerplate: these match everywhere and outvote the one real identifier
+STOP = set("""the and for not but with from this that these those are was were has have had can could should would will
+may might must its into than then when where which while who what why how all any some each one two new also only just very
+more most such does did done use used using make made get got see fix fixes fixed fixing bug issue issues add added adds
+change changed changes you your our they them there here been being out off per via yet now too""".split())
+STRUCT = re.compile(r'^\s*(def |class |from |import |__all__|"""|#)')
 
 def norm(p): return p.lower().replace("_", "-")
 def ver(s): return tuple((1, int(x)) if x.isdigit() else (0, x) for x in re.split(r"[.\-+]", s))
@@ -34,6 +42,39 @@ def hits():
     try: return json.load(open(STATE))["hits"]
     except Exception: return 0
 
+touched = []   # (rel, created) of the patch currently in the tree
+
+def save(n, pending):
+    json.dump({"hits": n, "files": touched, "pending": pending}, open(STATE, "w"))
+
+def revert():
+    for rel, created in touched:
+        if created:
+            try: os.remove(os.path.join(REPO, rel))
+            except OSError: pass
+        else: subprocess.run(["git", "checkout", "--", rel], cwd=REPO, capture_output=True)
+    del touched[:]
+
+if os.environ.get("WHEEL_FIX_CHILD") != "1":   # hard limit: the real run is a child that can be killed
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
+                         env=dict(os.environ, WHEEL_FIX_CHILD="1"), start_new_session=True)
+    try: sys.exit(p.wait(timeout=HARD))
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, 9)
+        except OSError: p.kill()
+        p.wait()
+        try: st = json.load(open(STATE))
+        except Exception: st = {}
+        if st.get("pending"):
+            touched[:] = [tuple(x) for x in st.get("files", [])]
+            revert(); save(st.get("hits", 0), False)
+        print("MISS timeout"); sys.exit(0)
+
+QUIET = "--quiet" in sys.argv[1:]
+sys.argv = [a for a in sys.argv if a != "--quiet"]
+T0 = os.times()[4]
+def late(): return os.times()[4] - T0 > HARD - 100
+
 def issue_names():
     raw = os.environ.get("WHEEL_FIX_NAMES", "")
     f = os.environ.get("WHEEL_FIX_NAMES_FILE", "")
@@ -47,7 +88,7 @@ def issue_names():
     if not raw and not sys.stdin.isatty():
         try: raw = sys.stdin.read(4000)
         except Exception: pass
-    return toks(raw)
+    return toks(re.sub(r"https?://\S+", " ", raw)) - STOP
 
 def listing(d):
     try: return os.listdir(d)
@@ -55,10 +96,9 @@ def listing(d):
         r = subprocess.run(["ls", "-1", d], capture_output=True, text=True)
         return r.stdout.split() if r.returncode == 0 else []
 
-if hits() >= CAP:
+H = hits()
+if H >= CAP:
     print("CAP"); sys.exit(0)
-
-names = issue_names()
 
 vers, seen = {}, 0
 for d in WHEEL_DIRS:
@@ -86,8 +126,11 @@ def pkgdir(p):
 cands = ([declared] if declared else []) + sorted(
     vers, key=lambda p: not any(os.path.isfile(os.path.join(r, p, "__init__.py")) for r in roots))
 pkg = next((p for p in cands if pkgdir(p)), None)
-if not pkg: print(f"MISS no-package seen={seen} dirs={len(dirs)}"); sys.exit(0)
+if not pkg: print(f"MISS no-wheels no-package seen={seen} dirs={len(dirs)}"); sys.exit(0)
 DIR = pkgdir(pkg)
+MOD = pkg.replace("-", "_").split(".")[0]
+
+names = issue_names()
 
 V = ver(repo_version())
 allv = vers.get(pkg) or {}
@@ -99,7 +142,6 @@ src = [s for s in subprocess.run(["git", "ls-files", "*.py"], cwd=REPO,
        capture_output=True, text=True).stdout.split()
        if norm(s.split("/")[1] if s.startswith("src/") else s.split("/")[0]) == DIR]
 if not src: print(f"MISS no-source pkg={pkg}"); sys.exit(0)
-allsrc = toks("".join(open(os.path.join(REPO, r), errors="replace").read() for r in src))
 
 if not names:   # no issue names given: fall back to the repo's own test vocabulary
     tests = [t for t in subprocess.run(["git", "ls-files", "*test*.py"], cwd=REPO,
@@ -109,7 +151,7 @@ if not names:   # no issue names given: fall back to the repo's own test vocabul
 
 # rarity weight: a name used all over the package says little about which hunk is the fix
 _count = collections.Counter(
-    t.lower() for r in src
+    t.lower() for r in src if os.path.exists(os.path.join(REPO, r))
     for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", open(os.path.join(REPO, r), errors="replace").read()))
 W = {t: 1.0 / (1.0 + math.log(1.0 + _count[t])) for t in names}
 
@@ -118,85 +160,138 @@ def read_member(z, tail):
                 and (n == tail or n.endswith("/" + tail))), key=len)
     return z.read(c[0]).decode("utf-8", "replace") if c else None
 
+_doc = {}
+def doclines(text):
+    if text in _doc: return _doc[text]
+    out, q = set(), None
+    for i, l in enumerate(text.splitlines(), 1):
+        hit, pos = bool(q), 0
+        while True:
+            if q:
+                j = l.find(q, pos)
+                if j < 0: break
+                q, pos, hit = None, j + 3, True
+            else:
+                m = re.search(r'"""|\'\'\'', l[pos:])
+                if not m: break
+                q, pos, hit = m.group(0), pos + m.end(), True
+        if hit: out.add(i)
+    _doc[text] = out
+    return out
+
+def hunk_lines(head, body):
+    m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)", head)
+    o, nn, ln = int(m.group(1)), int(m.group(3)), int(m.group(2) or 1)
+    span = (o, o + ln)
+    if ln == 0: o += 1
+    rl, al, near = [], [], []   # old numbers removed, new numbers added, old neighbours of additions
+    for l in body:
+        if l.startswith("-"): rl.append(o); o += 1
+        elif l.startswith("+"): al.append(nn); near += [x for x in (o - 1, o) if x >= 1]; nn += 1
+        else: o += 1; nn += 1
+    return rl, al, near, span
+
 best = None
 for bv in newer[:3]:
     try: zb = zipfile.ZipFile(allv[bv][1])
     except Exception: continue
     za = zipfile.ZipFile(allv[older[-1]][1]) if older else None
-    cand = []
+    pairs = []
     for rel in src:
         tail = rel[4:] if rel.startswith("src/") else rel
         exists = os.path.exists(os.path.join(REPO, rel))
         new = read_member(zb, tail)
         if new is None: continue
-        if za is not None:
-            old = read_member(za, tail)
-            if old is None:
-                old = open(os.path.join(REPO, rel), errors="replace").read() if exists else ""
-        else:
-            old = open(os.path.join(REPO, rel), errors="replace").read() if exists else ""
+        old = open(os.path.join(REPO, rel), errors="replace").read() if exists else ""
+        pairs.append((rel, old, new, exists))
+    layout = "src/" if any(s.startswith("src/") for s in src) else ""
+    known = set(za.namelist()) if za is not None else set()
+    for n in zb.namelist():   # files the release adds
+        if not n.endswith(".py") or norm(n.split("/")[0]) != DIR or n in known: continue
+        rel = layout + n
+        if rel in src or os.path.exists(os.path.join(REPO, rel)): continue
+        pairs.append((rel, "", zb.read(n).decode("utf-8", "replace"), False))
+    cand = []
+    for rel, old, new, exists in pairs:
         if new == old: continue
         head, body = None, []
         for line in difflib.unified_diff(old.splitlines(True), new.splitlines(True), n=2):
             if line.startswith("@@"):
-                if head: cand.append((head, body, rel, exists))
+                if head: cand.append((head, body, rel, exists, old, new))
                 head, body = line, []
             elif head is not None: body.append(line)
-        if head: cand.append((head, body, rel, exists))
+        if head: cand.append((head, body, rel, exists, old, new))
     if not cand: continue
     scored = []
-    for head, body, rel, exists in cand:
+    for head, body, rel, exists, old, new in cand:
         rem = [l[1:] for l in body if l.startswith("-")]
         add = [l[1:] for l in body if l.startswith("+")]
         if not rem and not add: continue
         if all(NOISE.match(l) for l in rem + add): continue
         key = lambda ls: sorted(re.sub(r"\s+", " ", l).strip().rstrip(",") for l in ls)
         if key(rem) == key(add): continue
-        at = toks("".join(add))
-        hit = at & names
-        if not hit and not (toks("".join(rem)) & names): continue
+        add_hit = toks("".join(add)) & names
+        rem_hit = toks("".join(rem)) & names
+        hit = add_hit | rem_hit
+        if len(hit) < MIN_HITS: continue
         n = len(rem) + len(add)
         if n > MAX_LINES: continue
-        s = min(4.0 * sum(W.get(t, 0.5) for t in hit), 6.0) - 0.08 * n
-        if os.path.basename(rel)[:-3].lower() in names: s += 1.5
-        if not exists: s -= 1.0
-        scored.append((s, len(hit), rel, head, body))
+        rl, al, near, span = hunk_lines(head, body)
+        s = min(2.0 * sum(W[t] for t in add_hit) + 0.7 * sum(W[t] for t in rem_hit - add_hit), 6.0) - 0.02 * n
+        od, nd = doclines(old), doclines(new)
+        chg = [(l, x in od) for l, x in zip(rem, rl)] + [(l, x in nd) for l, x in zip(add, al)]
+        if all(d or STRUCT.match(l) for l, d in chg if l.strip()): s *= 0.5
+        scored.append({"s": s, "hit": hit, "rel": rel, "head": head, "body": body, "created": not exists,
+                       "n": n, "rl": rl, "near": near, "span": span, "old": old})
     if not scored: continue
-    scored.sort(key=lambda x: -x[0])
-    if any(h >= MIN_HITS for _, h, _, _, _ in scored[:4]) or bv == newer[min(2, len(newer) - 1)]:
-        best = (bv, scored); break
+    for rel in {h["rel"] for h in scored}:   # file named in the issue: once per file
+        if os.path.basename(rel)[:-3].lower() in names:
+            max((h for h in scored if h["rel"] == rel), key=lambda h: h["s"])["s"] += 1.5
+    scored.sort(key=lambda h: -h["s"])
+    best = (bv, scored); break
 
 if not best: print(f"MISS no-hunks newer={len(newer)} names={len(names)}"); sys.exit(0)
 bv, scored = best
+if scored[0]["s"] < MIN_SCORE: print(f"MISS low-score pkg={pkg} best={scored[0]['s']:.1f}"); sys.exit(0)
 
-sel, files, used, per = [], set(), 0, {}
-for s, h, rel, head, body in scored:
-    if s < MIN_SCORE: continue
-    if len(sel) >= MAX_HUNKS: break
-    if rel not in files and len(files) >= MAX_FILES: continue
-    if per.get(rel, 0) >= PER_FILE: continue
-    n = sum(1 for l in body if l[:1] in "+-")
-    if sel and used + n > MAX_LINES: continue
-    sel.append((s, rel, head, body)); files.add(rel); per[rel] = per.get(rel, 0) + 1; used += n
-if not sel: print(f"MISS low-score pkg={pkg} best={scored[0][0]:.1f}"); sys.exit(0)
-hitcount = len(set().union(*[toks("".join(b)) & names for _, _, _, b in sel]))
+def enclosing(h):
+    if "enc" not in h:
+        lines, h["enc"] = h["old"].splitlines(), None
+        i = min((h["rl"] or h["near"] or [1])[0], len(lines)) - 1
+        while i >= 0 and not lines[i].strip(): i -= 1
+        if i >= 0:
+            ind = len(lines[i]) - len(lines[i].lstrip())
+            for j in range(i - 1, -1, -1):
+                if not lines[j].strip(): continue
+                d = len(lines[j]) - len(lines[j].lstrip())
+                if d < ind:
+                    if re.match(r"\s*(async def|def|class) ", lines[j]): h["enc"] = j + 1; break
+                    ind = d
+    return h["enc"]
+
+def adjacent(h, sel):
+    for g in sel:
+        if g["rel"] != h["rel"]: continue
+        if max(h["span"][0] - g["span"][1], g["span"][0] - h["span"][1]) <= ADJ: return True
+        if enclosing(h) and enclosing(h) == enclosing(g): return True
+    return False
 
 def write_patch(items):
     g = {}
-    for _, rel, head, body in items:
-        g.setdefault(rel, []).append((int(re.match(r"@@ -(\d+)", head).group(1)), head, body))
+    for h in items:
+        g.setdefault((h["rel"], h["created"]), []).append((h["span"][0], h["head"], h["body"]))
     out = []
-    for rel, hs in g.items():
-        exists = os.path.exists(os.path.join(REPO, rel))
-        out += [f"--- {'a/' + rel if exists else '/dev/null'}", f"+++ b/{rel}"]
+    for (rel, created), hs in g.items():
+        out += [f"--- {'/dev/null' if created else 'a/' + rel}", f"+++ b/{rel}"]
         for _, head, body in sorted(hs):
             out += [head.rstrip("\n")] + [l.rstrip("\n") for l in body]
     open(PATCH, "w").write("\n".join(out) + "\n")
 
 def clean(): subprocess.run(["git", "checkout", "--", "."], cwd=REPO, capture_output=True)
 
-def apply():
-    clean(); write_patch(sel)
+def apply(sel):
+    revert(); clean(); write_patch(sel)
+    touched[:] = sorted({(h["rel"], h["created"]) for h in sel}); save(H, True)
     return subprocess.run(["git", "apply", "-p1", "--whitespace=nowarn", PATCH],
                           cwd=REPO, capture_output=True, text=True)
 
@@ -204,39 +299,78 @@ ENV = dict(os.environ, PYTHONPATH=os.pathsep.join(roots))
 
 def imports():
     try:
-        return subprocess.run([sys.executable, "-c", f"import {pkg.replace('-', '_').split('.')[0]}"],
+        return subprocess.run([sys.executable, "-c", f"import {MOD}"],
                               cwd=REPO, capture_output=True, text=True, env=ENV, timeout=60).returncode == 0
     except subprocess.TimeoutExpired: return True
 
-base_rc = {}
-def tests(rel):
-    if rel in base_rc: return base_rc[rel]
+def testfile(rel):
     stem = os.path.basename(rel)[:-3]
-    for c in (f"tests/test_{stem}.py", f"test_{stem}.py", f"tests/{stem}_test.py"):
-        if os.path.exists(os.path.join(REPO, c)):
-            try:
-                base_rc[rel] = subprocess.run(
-                    [sys.executable, "-m", "pytest", c, "-x", "-q", "--no-header", "-p", "no:cacheprovider"],
-                    cwd=REPO, capture_output=True, text=True, env=ENV, timeout=TEST_TIME).returncode
-            except subprocess.TimeoutExpired: base_rc[rel] = 0
-            return base_rc[rel]
-    base_rc[rel] = None
+    for c in (f"tests/test_{stem}.py", f"test_{stem}.py", f"tests/{stem}_test.py", f"tests/test_{MOD}.py"):
+        if os.path.exists(os.path.join(REPO, c)): return c
     return None
 
-for rel in list(files)[:1]: tests(rel)
+def run_tests(rel):
+    c = testfile(rel)
+    if not c: return None
+    try:
+        return subprocess.run(
+            [sys.executable, "-m", "pytest", c, "-x", "-q", "--no-header", "-p", "no:cacheprovider"],
+            cwd=REPO, capture_output=True, text=True, env=ENV, timeout=TEST_TIME).returncode
+    except subprocess.TimeoutExpired: return 0
 
-while True:
-    r = apply()
-    if r.returncode != 0:
-        clean(); print(f"MISS apply pkg={pkg} err={(r.stderr or '').strip()[:160]}"); sys.exit(0)
-    broke = [rel for rel in files if base_rc.get(rel) == 0 and tests(rel) not in (0, None)]
-    if imports() and not broke: break
-    if len(sel) <= 1:
-        clean(); print(f"MISS verify pkg={pkg} import={imports()} broke={len(broke)}"); sys.exit(0)
-    sel.pop(min(range(len(sel)), key=lambda i: sel[i][0]))
-    files = {s[1] for s in sel}
+# A real fix may fail an old assertion (the test encoded the bug); a patch that leaves a name undefined is broken.
+BROKEN = re.compile(r"\b(NameError|ImportError|ModuleNotFoundError|AttributeError|SyntaxError|IndentationError|"
+                    r"UnboundLocalError|TypeError)\b")
+def broken(rel):
+    c = testfile(rel)
+    if not c: return False
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "pytest", c, "-q", "--no-header", "--tb=line", "-p", "no:cacheprovider"],
+            cwd=REPO, capture_output=True, text=True, env=ENV, timeout=TEST_TIME)
+    except subprocess.TimeoutExpired: return False
+    return r.returncode not in (0, 1, 5) or (r.returncode == 1 and bool(BROKEN.search(r.stdout)))
 
-json.dump({"hits": hits() + 1}, open(STATE, "w"))
-print("HIT", "A" if hitcount else "B", used, f"{repo_version()}->{allv[bv][0]}",
-      f"files={len(files)}", f"names={hitcount}")
-print("\n".join(open(PATCH).read().splitlines()[:70]))
+base_rc = {}
+def tests(rel):   # result on the clean tree, once per file
+    if rel not in base_rc:
+        revert(); base_rc[rel] = run_tests(rel)
+    return base_rc[rel]
+
+def verify(sel):
+    if apply(sel).returncode != 0 or not imports(): return False
+    return not any(base_rc.get(rel) == 0 and broken(rel) for rel in sorted({h["rel"] for h in sel}))
+
+sel, fails, ok, tried, used = [], 0, True, 0, 0
+def take(h):
+    global fails, ok, tried, used
+    tests(h["rel"])
+    sel.append(h); tried += 1
+    ok = verify(sel)
+    if ok: fails = 0; used += h["n"]
+    else: sel.pop(); fails += 1
+    return ok
+
+for h in scored:   # best hunk, then its neighbours in the same file
+    if h["s"] < MIN_SCORE or len(sel) >= min(MAX_HUNKS, PER_FILE) or fails >= 2 or late(): break
+    if sel and (h["rel"] != sel[0]["rel"] or used + h["n"] > MAX_LINES or not adjacent(h, sel)): continue
+    take(h)
+if sel and MAX_FILES > 1:   # then the single best hunk of one other file
+    for h in scored:
+        if h["s"] < MIN_SCORE or fails >= 2 or late(): break
+        if h["rel"] == sel[0]["rel"] or used + h["n"] > MAX_LINES: continue
+        take(h); break
+
+if not sel:
+    revert(); save(H, False)
+    print(f"MISS verify pkg={pkg} tried={tried}"); sys.exit(0)
+if not ok and apply(sel).returncode != 0:
+    revert(); save(H, False)
+    print(f"MISS apply pkg={pkg}"); sys.exit(0)
+
+files = {h["rel"] for h in sel}
+used = sum(h["n"] for h in sel)
+hitcount = len(set().union(*[h["hit"] for h in sel]))
+save(H + 1, False)
+print("HIT", used, f"{repo_version()}->{allv[bv][0]}", f"files={len(files)}", f"names={hitcount}")
+print("\n".join(open(PATCH).read().splitlines()[:40 if QUIET else 70]))

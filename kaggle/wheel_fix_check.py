@@ -56,7 +56,10 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
                    f"WHEEL_FIX_NAMES_FILE={out.resolve()}/issue-{sid}.txt "
                    f"WHEEL_FIX_STATE={out.resolve()}/state-{sid}.json "
                    f"WHEEL_FIX_PATCH={out.resolve()}/patch-{sid}.patch ")
+            t1 = time.perf_counter()
             r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
+            info["skill_seconds"] = round(time.perf_counter() - t1, 1)
+            info["porcelain"] = (sb.exec(sid, "cd /workspace && git status --porcelain").stdout or "").strip()[:300]
             out_text = (r.stdout or "") + (r.stderr or "")
             info["stdout"] = out_text[-600:]
             info["head"] = (out_text.splitlines() or [""])[0][:120]

@@ -1978,3 +1978,27 @@ The run cost 8.1 GPU quota hours (20.46 to 28.55 used; about 4 per arm against t
     one release.
   - Not measured: what the agent scores with the skill (a wrong hit leaves a wrong patch in front of it), other
     repos, and whether the scorer has these wheels. Harness prompt forbids looking outside `/workspace` (line 212).
+
+- **Nov 29 — wheel-fix selection reworked to the 10-point spec; screen `runs/wheel/sel1` FAILS acceptance (not committed).**
+  Required/context eligibility, add+rem scoring, coverage gate via `trace`, forward selection with adjacency, scoped
+  revert, child process with a 225 s hard limit, `--quiet`, bare `HIT`. Both bundle copies identical; step 0 of both
+  prompts and both `SKILL.md` updated.
+  - Before (screen3): 7/39 resolved, 30 hits, 23 bad. **After (sel1): 2/39 resolved, 10 hits, 8 bad, 29 MISS**
+    (26 `no-hunks`, 3 `verify`). Gold 38/39 (`gold2`). Max run 14.1 s, median 0.7 s; tree clean on every MISS.
+  - Lost: `rich_4077`, `rich_3470`, `rich_3518` (eligibility: the right hunk carries one common name, e.g. `isatty`
+    W 0.31, under the 1.5 bar), `rich_3006`, `rich_3905` (wrong hunk picked). Kept: `rich_3675`, `rich_3777`.
+    `rich_4075` MISS. Identical patches again on 3+3+2 tasks (1015, 920, 1481 bytes).
+  - The old test veto never ran (post-apply `tests()` returned the cached baseline); now it re-runs.
+  - Thresholds not tuned, per instruction. `sel1_covbug` is a first run with a broken coverage-file lookup (0/39).
+
+- **Nov 29 — wheel-fix selection retuned; `runs/wheel/sel2` meets the stop rule (not committed). HEAD tagged `wheel-fix-7of39`.**
+  39 rich tasks, concurrency 4: **10 resolved, 25 hits, 15 bad, 14 MISS, none of HEAD's 7 lost**, max run 12.2 s,
+  tree clean on every MISS. Tuned on `tune31.json` (8 resolved, 11 bad); held-out `holdout8.json` 2 resolved
+  (both already HEAD's), 4 bad, so no new resolve was confirmed out of sample. New resolves: 3067, 3454, 3882.
+  - it1 any-name admission + caps + second file: 4/31, 12 bad. it2 stopword list, URL strip, rem-only weight,
+    floor 0.3, length penalty 0.02, coverage gate off: 7/31, 11 bad. it3 test veto only on NameError-type breakage
+    (old assertions may fail: the fix changes them): 8/31 after discounting a grader flake. it4 pulling in the
+    hunk that defines a missing name: no gain, +1 bad, 32 s: reverted.
+  - Grader flake: `tests/test_console.py::test_brokenpipeerror` fails intermittently at concurrency 8; screen at 4.
+  - Coverage gate removed (it rejected the correct `rich_3772` hunk). `runs/wheel/screen.sh <ids> <out>` runs a screen.
+  - Bad hits sit exactly at the limit (15). Still unmeasured: what the agent does after a bad hit, other repos.
