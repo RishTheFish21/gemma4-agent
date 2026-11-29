@@ -15,7 +15,7 @@ WHEEL_DIRS = [d for d in (os.environ.get("WHEEL_FIX_WHEELS"), "/wheels",
                           "/kaggle/input/competitions/gemma-4-developer-agent/wheels") if d]
 CAP = 2
 MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 2, 4, 40, 2, 60
-MIN_HITS, MIN_SCORE = 1, 0.3
+MIN_HITS, MIN_SCORE = 1, float(os.environ.get("WHEEL_FIX_MIN_SCORE", "0.3"))
 TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "45"))
 HARD = int(os.environ.get("WHEEL_FIX_HARD", "225"))
 NOISE = re.compile(r"__version__|changelog|^\s*#|^\s*$")

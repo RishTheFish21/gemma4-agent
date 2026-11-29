@@ -55,7 +55,8 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
             env = (f"WHEEL_FIX_REPO={sb._host_path(sid, '/workspace')} WHEEL_FIX_WHEELS={wl} "
                    f"WHEEL_FIX_NAMES_FILE={out.resolve()}/issue-{sid}.txt "
                    f"WHEEL_FIX_STATE={out.resolve()}/state-{sid}.json "
-                   f"WHEEL_FIX_PATCH={out.resolve()}/patch-{sid}.patch ")
+                   f"WHEEL_FIX_PATCH={out.resolve()}/patch-{sid}.patch "
+                   f"WHEEL_FIX_MIN_SCORE={os.environ.get('MIN_SCORE', '0.3')} ")
             t1 = time.perf_counter()
             r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
             info["skill_seconds"] = round(time.perf_counter() - t1, 1)
