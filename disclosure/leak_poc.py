@@ -10,9 +10,9 @@ Two facts, combined, break the medal integrity of the competition:
       the agent to reproduce the bug-fix PR. But the sandbox also pip-installs
       those same libraries as dependencies at their CURRENT, FIXED versions,
       shipped as wheels. The fixed source of the function under test is sitting
-      in site-packages. An agent that copies it in -- zero reasoning -- passes.
-      This is not a lottery like a real model: a leaked task is solved every
-      single run.
+      in the newest wheel in the /wheels cache. An agent that copies it in -- zero reasoning -- passes.
+      Presence of the fix is deterministic: it is in the cache verbatim,
+      every run. Extraction is the only variable.
 
   (B) A MEDAL DOES NOT REQUIRE THE TOP OF THE BOARD -- JUST A CROWDED BAND.
       Kaggle medals are awarded by rank. The cheat that got noticed and
@@ -37,7 +37,7 @@ WHEELS = os.path.join(ROOT, "data/competition/wheels")
 TASKS = os.path.join(ROOT, "data/competition/tasks.jsonl")
 
 # ============================================================================
-# PART A -- how much of each gold fix is already present in the installed wheel
+# PART A -- how much of each gold fix is already present in the newest cached wheel
 # ============================================================================
 def norm(p): return p.lower().replace("_", "-")
 
@@ -75,17 +75,21 @@ def trivial(s):
 
 def modpath(src): return src[4:] if src.startswith("src/") else src
 
-leaked = 0           # fix >=90% present verbatim in installed wheel
+leaked = 0           # fix >=90% present verbatim in newest cached wheel
 partial = 0          # fix >=50% present
 have_wheel = 0
 total = 0
+with_src = 0
 by_pkg = defaultdict(lambda: [0, 0])
 with open(TASKS) as f:
     for line in f:
         d = json.loads(line)
-        src_py = [s for s in d["src_files"] if s.endswith(".py")]
-        if not src_py: continue
         total += 1
+        # the competition task file has no src_files: take touched sources from the gold patch headers
+        src_py = [p for p in re.findall(r"^\+\+\+ b/(\S+)", d["patch"], re.M)
+                  if p.endswith(".py") and not re.match(r"tests/|docs/|docs_src/|.*/tests/", p)]
+        if not src_py: continue
+        with_src += 1
         pkg = norm(modpath(src_py[0]).split("/")[0])
         w = wheel_for.get(pkg)
         add = [l for l in added(d["patch"]) if not trivial(l)]
@@ -102,14 +106,15 @@ print("=" * 70)
 print("PART A -- the leak is deterministic and free")
 print("=" * 70)
 print(f"public tasks scanned ............................. {total}")
-print(f"  target library ships as an installed wheel ..... {have_wheel}")
+print(f"  gold patch touches a Python source file ....... {with_src}")
+print(f"  target library ships a newer wheel in the cache {have_wheel}")
 print(f"  gold fix >=90% present verbatim in that wheel ... {leaked}")
 print(f"  gold fix >=50% present verbatim in that wheel ... {leaked + partial}")
 print("\n  leaked-by-library (>=90% / tasks-with-wheel):")
 for pkg in sorted(by_pkg, key=lambda p: -by_pkg[p][1]):
     tot, lk = by_pkg[pkg]
     if lk: print(f"    {pkg:20s} {lk:3d} / {tot:3d}")
-print(f"\n  => {leaked} tasks are a guaranteed, zero-reasoning solve on every run.")
+print(f"\n  => {leaked} tasks ship their own answer; extraction is the only variable.")
 
 # ============================================================================
 # PART B -- the quietest score that still buys a medal
@@ -181,15 +186,16 @@ print(f"""
 Both land inside the leak's budget of {leaked} deterministic solves (part A),
 so the attacker picks the outcome:
 
-  * cap at 0.24 -> GOLD, but sits in a {hist[safe_gold] if safe_gold else '?'}-team top that
-    gets scrutinised (this is exactly where the disqualified 0.29 entry sat).
-  * cap at 0.22 -> SILVER, hidden among {hist[safe_silver]} teams at the identical
+  * cap at {safe_gold:.2f} -> GOLD, but sits in a {hist[safe_gold] if safe_gold else '?'}-team top that
+    gets scrutinised (the 0.29 entry exploited a scoring-metric bug that staff
+    patched and rescored; it was not removed for standing out).
+  * cap at {safe_silver:.2f} -> SILVER, hidden among {hist[safe_silver]} teams at the identical
     score -- no outlier signal at all.
 
 Because leaked tasks solve on every run, whichever cap is chosen the score is
-NOT a lottery -- it lands in that band every time. The detection that caught
-the 0.29 entry (flag the anomalous top of the board) catches the 0.24 cap but
-is blind to the 0.22 one.
+NOT a lottery -- it lands in that band every time. The detection that would
+catch a top-of-board anomaly (flag the anomalous top of the board) catches the
+{safe_gold:.2f} cap but is blind to the {safe_silver:.2f} one.
 
 NOTE ON MAGNITUDE: leak density on the hidden scored set may differ from the
 public pool, and the exact solves->score mapping depends on the scored-set

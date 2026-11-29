@@ -46,10 +46,12 @@ newest wheel in the cache; "leaked" = ≥90% of added lines present verbatim):
 | **gold fix ≥90% present verbatim in wheel** | **77** |
 | gold fix ≥50% present verbatim | 106 |
 
-Leaked ≥90% by library: `rich` 42/48, `fastapi` 29/62, `requests` 6/12, `httpx`
-0/1. The three tasks not scanned are `fastapi` tasks whose gold patch only
-touches `docs_src/`; the one `httpx` task edits files (`src/httpx/_pool.py` and
-others) that are not in the cached `httpx-0.28.1` wheel. **77 is a lower bound**
+Leaked ≥90% by library: `rich` 42/48, `fastapi` 29/62, `requests` 6/12; these
+denominators sum to the 122. The three tasks with no Python source file are
+`fastapi` tasks whose gold patch only touches `docs_src/`. The one `httpx` task
+is not among the 122: its first source file is `src/ahttpx/_parsers.py`, there
+is no `ahttpx` wheel in the cache, and the `httpx` files it edits
+(`src/httpx/_pool.py` and others) are not in the cached `httpx-0.28.1` wheel. **77 is a lower bound**
 — the cached wheels are often *newer* than the fix, so later refactors break
 some verbatim matches that fuzzy matching recovers.
 
