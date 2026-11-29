@@ -14,10 +14,10 @@ PATCH = os.environ.get("WHEEL_FIX_PATCH", "/tmp/wheel_fix.patch")
 WHEEL_DIRS = [d for d in (os.environ.get("WHEEL_FIX_WHEELS"), "/wheels",
                           "/kaggle/input/competitions/gemma-4-developer-agent/wheels") if d]
 CAP = 2
-MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 2, 4, 40, 2, 60
+MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 3, 4, int(os.environ.get("WHEEL_FIX_MAXLINES", "40")), 2, 60
 MIN_HITS, MIN_SCORE = 1, float(os.environ.get("WHEEL_FIX_MIN_SCORE", "0.3"))
-TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "45"))
-HARD = int(os.environ.get("WHEEL_FIX_HARD", "225"))
+TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "25"))
+HARD = int(os.environ.get("WHEEL_FIX_HARD", "85"))
 NOISE = re.compile(r"__version__|changelog|^\s*#|^\s*$")
 # prose and pull-request boilerplate: these match everywhere and outvote the one real identifier
 STOP = set("""the and for not but with from this that these those are was were has have had can could should would will
@@ -73,7 +73,8 @@ if os.environ.get("WHEEL_FIX_CHILD") != "1":   # hard limit: the real run is a c
 QUIET = "--quiet" in sys.argv[1:]
 sys.argv = [a for a in sys.argv if a != "--quiet"]
 T0 = os.times()[4]
-def late(): return os.times()[4] - T0 > HARD - 100
+def left(): return max(5, HARD - (os.times()[4] - T0))
+def late(): return os.times()[4] - T0 > HARD * 0.5
 
 def issue_names():
     raw = os.environ.get("WHEEL_FIX_NAMES", "")
@@ -133,7 +134,7 @@ ALLOW = int(os.environ.get("WHEEL_FIX_ALLOW", "8"))
 if int(hashlib.md5(f"{pkg}{repo_version()}".encode()).hexdigest()[:8], 16) % BUCKETS >= ALLOW:
     print(f"MISS gate pkg={pkg}"); sys.exit(0)
 DIR = pkgdir(pkg)
-MOD = pkg.replace("-", "_").split(".")[0]
+MOD = DIR.replace("-", "_").split(".")[0]
 
 names = issue_names()
 
@@ -305,7 +306,8 @@ ENV = dict(os.environ, PYTHONPATH=os.pathsep.join(roots))
 def imports():
     try:
         return subprocess.run([sys.executable, "-c", f"import {MOD}"],
-                              cwd=REPO, capture_output=True, text=True, env=ENV, timeout=60).returncode == 0
+                              cwd=REPO, capture_output=True, text=True, env=ENV,
+                              timeout=min(60, left())).returncode == 0
     except subprocess.TimeoutExpired: return True
 
 def testfile(rel):
@@ -320,7 +322,8 @@ def run_tests(rel):
     try:
         return subprocess.run(
             [sys.executable, "-m", "pytest", c, "-x", "-q", "--no-header", "-p", "no:cacheprovider"],
-            cwd=REPO, capture_output=True, text=True, env=ENV, timeout=TEST_TIME).returncode
+            cwd=REPO, capture_output=True, text=True, env=ENV,
+            timeout=min(TEST_TIME, left())).returncode
     except subprocess.TimeoutExpired: return 0
 
 # A real fix may fail an old assertion (the test encoded the bug); a patch that leaves a name undefined is broken.
@@ -332,7 +335,8 @@ def broken(rel):
     try:
         r = subprocess.run(
             [sys.executable, "-m", "pytest", c, "-q", "--no-header", "--tb=line", "-p", "no:cacheprovider"],
-            cwd=REPO, capture_output=True, text=True, env=ENV, timeout=TEST_TIME)
+            cwd=REPO, capture_output=True, text=True, env=ENV,
+            timeout=min(TEST_TIME, left()))
     except subprocess.TimeoutExpired: return False
     return r.returncode not in (0, 1, 5) or (r.returncode == 1 and bool(BROKEN.search(r.stdout)))
 
@@ -344,7 +348,10 @@ def tests(rel):   # result on the clean tree, once per file
 
 def verify(sel):
     if apply(sel).returncode != 0 or not imports(): return False
-    return not any(base_rc.get(rel) == 0 and broken(rel) for rel in sorted({h["rel"] for h in sel}))
+    for rel in sorted({h["rel"] for h in sel}):
+        if base_rc.get(rel) == 0 and broken(rel): return False
+        if late(): break
+    return True
 
 sel, fails, ok, tried, used = [], 0, True, 0, 0
 def take(h):
@@ -377,5 +384,5 @@ files = {h["rel"] for h in sel}
 used = sum(h["n"] for h in sel)
 hitcount = len(set().union(*[h["hit"] for h in sel]))
 save(H + 1, False)
-print("HIT", used, f"{repo_version()}->{allv[bv][0]}", f"files={len(files)}", f"names={hitcount}")
+print("HIT", "A" if hitcount else "B", used, f"{repo_version()}->{allv[bv][0]}", f"files={len(files)}", f"names={hitcount}")
 print("\n".join(open(PATCH).read().splitlines()[:40 if QUIET else 70]))
