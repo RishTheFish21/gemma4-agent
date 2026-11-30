@@ -10,7 +10,7 @@ Read `gold_resolved` first: a task whose gold patch does not resolve says nothin
 import asyncio, json, time
 from pathlib import Path
 
-SKILL = Path("submissions/main31b/skills/wheel-fix/scripts/fix_from_wheel.py").read_text()
+SKILL = Path("submissions/pub_bf_t1k_wheel/skills/wheel-fix/scripts/fix_from_wheel.py").read_text()
 KINDS = ("fix", "gold", "control")
 
 
@@ -59,7 +59,8 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
                    f"WHEEL_FIX_MIN_SCORE={os.environ.get('MIN_SCORE', '0.3')} ")
             t1 = time.perf_counter()
             r = sb.exec(sid, f"cd /workspace && {env}python3 /tmp/fix_from_wheel.py", timeout=240)
-            info["skill_seconds"] = round(time.perf_counter() - t1, 1)
+            info["script_s"] = info["skill_seconds"] = round(time.perf_counter() - t1, 1)
+            info["stderr"] = (r.stderr or "")[-400:]
             info["porcelain"] = (sb.exec(sid, "cd /workspace && git status --porcelain").stdout or "").strip()[:300]
             out_text = (r.stdout or "") + (r.stderr or "")
             info["stdout"] = out_text[-600:]
@@ -96,7 +97,8 @@ async def check(sb, tasks_path, snapshots_dir, ids, concurrency, out, kinds=KIND
         rows.append(row)
         ok = row["resolved"] == (kind != "control")
         print(f"{'ok ' if ok else 'BAD'} {kind:<7} {task.instance_id:<24} resolved={row['resolved']} "
-              f"bytes={row.get('patch_bytes')} {row['seconds']}s {row.get('head', '')[:60]!r}", flush=True)
+              f"bytes={row.get('patch_bytes')} {row['seconds']}s script_s={row.get('script_s')} "
+              f"{row.get('head', '')[:60]!r}", flush=True)
 
     await asyncio.gather(*(one(t, k) for t in tasks for k in kinds))
     (out / "wheel_fix_check.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))

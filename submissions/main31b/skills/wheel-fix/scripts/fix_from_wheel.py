@@ -6,14 +6,17 @@ between the checkout and the newest available. Hunks must name something from th
 patch must import and must not leave the changed module's tests with undefined names or similar
 breakage (a failed old assertion is allowed), else hunks are dropped or the tree is reverted.
 """
-import collections, difflib, json, math, os, re, subprocess, sys, zipfile
+import collections, difflib, fcntl, json, math, os, re, select, signal, subprocess, sys, tempfile, zipfile
 
 REPO = os.environ.get("WHEEL_FIX_REPO", "/workspace")
-STATE = os.environ.get("WHEEL_FIX_STATE", "/tmp/wheel_fix_state.json")
-PATCH = os.environ.get("WHEEL_FIX_PATCH", "/tmp/wheel_fix.patch")
+STATE = os.environ.get("WHEEL_FIX_STATE", "/tmp/wheel_fix_state.json")   # shared between tasks: hit counter only
+_GIT = os.path.join(os.path.abspath(REPO), ".git")   # per workspace, and git does not see what is in it
+if not os.path.isdir(_GIT): _GIT = tempfile.gettempdir()
+RUN = os.path.join(_GIT, "wheel_fix_run.json")   # files and pending flag of the patch in this tree
+PATCH = os.environ.get("WHEEL_FIX_PATCH", os.path.join(_GIT, "wheel_fix.patch"))
 WHEEL_DIRS = [d for d in (os.environ.get("WHEEL_FIX_WHEELS"), "/wheels",
                           "/kaggle/input/competitions/gemma-4-developer-agent/wheels") if d]
-CAP = 2
+CAP = 28
 MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 3, 4, int(os.environ.get("WHEEL_FIX_MAXLINES", "40")), 2, 60
 MIN_HITS, MIN_SCORE = 1, float(os.environ.get("WHEEL_FIX_MIN_SCORE", "0.3"))
 TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "25"))
@@ -27,15 +30,24 @@ change changed changes you your our they them there here been being out off per 
 STRUCT = re.compile(r'^\s*(def |class |from |import |__all__|"""|#)')
 
 def norm(p): return p.lower().replace("_", "-")
-def ver(s): return tuple((1, int(x)) if x.isdigit() else (0, x) for x in re.split(r"[.\-+]", s))
+try: from packaging.version import Version as _V, InvalidVersion as _IV
+except ImportError:
+    try: from pip._vendor.packaging.version import Version as _V, InvalidVersion as _IV
+    except ImportError: _V = None
+def ver(s):
+    if _V:
+        try: return _V(s)
+        except _IV: return _V("0")
+    return tuple((1, int(x)) if x.isdigit() else (0, x) for x in re.split(r"[.\-+]", s))
 def toks(s): return {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", s)}
 
 def repo_version():
     for rel in ("pyproject.toml", "setup.cfg", "setup.py"):
         p = os.path.join(REPO, rel)
         if os.path.exists(p):
-            m = re.search(r'^\s*version\s*[=:]\s*["\']([^"\']+)', open(p, errors="replace").read(), re.M)
-            if m: return m.group(1)
+            m = re.search(r'^\s*version\s*[=:]\s*(?:["\']([^"\']+)|(\d[^\s,;#]*))',
+                          open(p, errors="replace").read(), re.M)
+            if m: return m.group(1) or m.group(2)
     return "0"
 
 def hits():
@@ -44,31 +56,65 @@ def hits():
 
 touched = []   # (rel, created) of the patch currently in the tree
 
-def save(n, pending):
-    json.dump({"hits": n, "files": touched, "pending": pending}, open(STATE, "w"))
+def _write(path, text):   # a reader sees the old file or the new one, never a truncated one
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
+    with os.fdopen(fd, "w") as f: f.write(text)
+    os.replace(tmp, path)
+
+def bump():   # read-modify-write under a lock; False when the cap is already reached
+    with open(STATE + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        n = hits()
+        if n >= CAP: return False
+        _write(STATE, json.dumps({"hits": n + 1}))
+    return True
+
+def load_run():
+    try: return json.load(open(RUN))
+    except Exception: return {}
+
+def save(pending, hit=None):
+    _write(RUN, json.dumps({"files": touched, "pending": pending, "hit": hit}))
 
 def revert():
     for rel, created in touched:
         if created:
             try: os.remove(os.path.join(REPO, rel))
             except OSError: pass
-        else: subprocess.run(["git", "checkout", "--", rel], cwd=REPO, capture_output=True)
+        elif subprocess.run(["git", "checkout", "--", rel], cwd=REPO, capture_output=True).returncode != 0:
+            r = subprocess.run(["git", "show", ":" + rel], cwd=REPO, capture_output=True)   # index copy, needs no lock
+            if r.returncode == 0: open(os.path.join(REPO, rel), "wb").write(r.stdout)
     del touched[:]
 
-if os.environ.get("WHEEL_FIX_CHILD") != "1":   # hard limit: the real run is a child that can be killed
+if os.environ.get("WHEEL_FIX_CHILD") != str(os.getppid()):   # hard limit: the real run is a child that can be killed
+    st = load_run()
+    if st.get("pending"):   # an earlier run died with its patch in the tree
+        touched[:] = [tuple(x) for x in st.get("files", [])]
+        revert()
+    save(False)
     p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
-                         env=dict(os.environ, WHEEL_FIX_CHILD="1"), start_new_session=True)
-    try: sys.exit(p.wait(timeout=HARD))
-    except subprocess.TimeoutExpired:
-        try: os.killpg(p.pid, 9)
-        except OSError: p.kill()
-        p.wait()
-        try: st = json.load(open(STATE))
-        except Exception: st = {}
-        if st.get("pending"):
-            touched[:] = [tuple(x) for x in st.get("files", [])]
-            revert(); save(st.get("hits", 0), False)
-        print("MISS timeout"); sys.exit(0)
+                         env=dict(os.environ, WHEEL_FIX_CHILD=str(os.getpid())), start_new_session=True)
+    def _term(*a): raise subprocess.TimeoutExpired("wheel-fix", HARD)
+    signal.signal(signal.SIGTERM, _term)
+    try: rc = p.wait(timeout=HARD)
+    except subprocess.TimeoutExpired: rc = None
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try: os.killpg(p.pid, 9)
+    except OSError: pass
+    p.wait()
+    if rc is None:   # a git command killed mid-run leaves its lock behind
+        try: os.remove(os.path.join(REPO, ".git", "index.lock"))
+        except OSError: pass
+    st = load_run()
+    if st.get("pending"):
+        touched[:] = [tuple(x) for x in st.get("files", [])]
+        revert(); save(False)
+        print("MISS timeout" if rc is None else "MISS crash"); sys.exit(0)
+    if rc is None: print(st.get("hit") or "MISS timeout")   # killed after its patch was final but before printing
+    sys.exit(rc or 0)
+try:   # die with the parent if it is killed outright
+    import ctypes; ctypes.CDLL(None).prctl(1, 9)
+except Exception: pass
 
 QUIET = "--quiet" in sys.argv[1:]
 sys.argv = [a for a in sys.argv if a != "--quiet"]
@@ -87,7 +133,9 @@ def issue_names():
             raw = " ".join(str(v) for k, v in d.items() if k == "names") or " ".join(map(str, d.values()))
         except Exception: pass
     if not raw and not sys.stdin.isatty():
-        try: raw = sys.stdin.read(4000)
+        try:   # an open pipe with nothing in it must not block until the hard limit
+            if select.select([sys.stdin], [], [], 2)[0]:
+                raw = os.read(sys.stdin.fileno(), 4000).decode("utf-8", "replace")
         except Exception: pass
     return toks(re.sub(r"https?://\S+", " ", raw)) - STOP
 
@@ -100,6 +148,9 @@ def listing(d):
 H = hits()
 if H >= CAP:
     print("CAP"); sys.exit(0)
+if subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO,
+                  capture_output=True, text=True).stdout.strip():   # clean() would discard these edits
+    print("MISS dirty"); sys.exit(0)
 
 vers, seen = {}, 0
 for d in WHEEL_DIRS:
@@ -201,14 +252,15 @@ best = None
 for bv in newer[:3]:
     try: zb = zipfile.ZipFile(allv[bv][1])
     except Exception: continue
-    za = zipfile.ZipFile(allv[older[-1]][1]) if older else None
+    try: za = zipfile.ZipFile(allv[older[-1]][1]) if older else None
+    except Exception: za = None
     pairs = []
     for rel in src:
         tail = rel[4:] if rel.startswith("src/") else rel
         exists = os.path.exists(os.path.join(REPO, rel))
         new = read_member(zb, tail)
         if new is None: continue
-        old = open(os.path.join(REPO, rel), errors="replace").read() if exists else ""
+        old = open(os.path.join(REPO, rel), errors="replace", newline="").read() if exists else ""
         pairs.append((rel, old, new, exists))
     layout = "src/" if any(s.startswith("src/") for s in src) else ""
     known = set(za.namelist()) if za is not None else set()
@@ -290,23 +342,27 @@ def write_patch(items):
     for (rel, created), hs in g.items():
         out += [f"--- {'/dev/null' if created else 'a/' + rel}", f"+++ b/{rel}"]
         for _, head, body in sorted(hs):
-            out += [head.rstrip("\n")] + [l.rstrip("\n") for l in body]
+            out.append(head.rstrip("\n"))
+            for l in body:
+                out.append(l.rstrip("\n"))
+                if not l.endswith("\n"): out.append("\\ No newline at end of file")
     open(PATCH, "w").write("\n".join(out) + "\n")
 
 def clean(): subprocess.run(["git", "checkout", "--", "."], cwd=REPO, capture_output=True)
 
 def apply(sel):
     revert(); clean(); write_patch(sel)
-    touched[:] = sorted({(h["rel"], h["created"]) for h in sel}); save(H, True)
+    touched[:] = sorted({(h["rel"], h["created"]) for h in sel}); save(True)
     return subprocess.run(["git", "apply", "-p1", "--whitespace=nowarn", PATCH],
                           cwd=REPO, capture_output=True, text=True)
 
-ENV = dict(os.environ, PYTHONPATH=os.pathsep.join(roots))
+ENV = dict(os.environ, PYTHONPATH=os.pathsep.join(roots), PYTHONDONTWRITEBYTECODE="1")
+ENV.pop("WHEEL_FIX_CHILD", None)
 
 def imports():
     try:
         return subprocess.run([sys.executable, "-c", f"import {MOD}"],
-                              cwd=REPO, capture_output=True, text=True, env=ENV,
+                              cwd=REPO, capture_output=True, text=True, errors="replace", env=ENV,
                               timeout=min(60, left())).returncode == 0
     except subprocess.TimeoutExpired: return True
 
@@ -322,7 +378,7 @@ def run_tests(rel):
     try:
         return subprocess.run(
             [sys.executable, "-m", "pytest", c, "-x", "-q", "--no-header", "-p", "no:cacheprovider"],
-            cwd=REPO, capture_output=True, text=True, env=ENV,
+            cwd=REPO, capture_output=True, text=True, errors="replace", env=ENV,
             timeout=min(TEST_TIME, left())).returncode
     except subprocess.TimeoutExpired: return 0
 
@@ -335,7 +391,7 @@ def broken(rel):
     try:
         r = subprocess.run(
             [sys.executable, "-m", "pytest", c, "-q", "--no-header", "--tb=line", "-p", "no:cacheprovider"],
-            cwd=REPO, capture_output=True, text=True, env=ENV,
+            cwd=REPO, capture_output=True, text=True, errors="replace", env=ENV,
             timeout=min(TEST_TIME, left()))
     except subprocess.TimeoutExpired: return False
     return r.returncode not in (0, 1, 5) or (r.returncode == 1 and bool(BROKEN.search(r.stdout)))
@@ -374,15 +430,20 @@ if sel and MAX_FILES > 1:   # then the single best hunk of one other file
         if take(h): break
 
 if not sel:
-    revert(); save(H, False)
+    revert(); save(False)
     print(f"MISS verify pkg={pkg} tried={tried}"); sys.exit(0)
 if not ok and apply(sel).returncode != 0:
-    revert(); save(H, False)
+    revert(); save(False)
     print(f"MISS apply pkg={pkg}"); sys.exit(0)
 
 files = {h["rel"] for h in sel}
 used = sum(h["n"] for h in sel)
 hitcount = len(set().union(*[h["hit"] for h in sel]))
-save(H + 1, False)
-print("HIT", "A" if hitcount else "B", used, f"{repo_version()}->{allv[bv][0]}", f"files={len(files)}", f"names={hitcount}")
-print("\n".join(open(PATCH).read().splitlines()[:40 if QUIET else 70]))
+if not bump():   # the last slot went to another task since the check at the top
+    revert(); save(False)
+    print("CAP"); sys.exit(0)
+out = "\n".join([" ".join(map(str, ("HIT", "A" if hitcount else "B", used, f"{repo_version()}->{allv[bv][0]}",
+                                     f"files={len(files)}", f"names={hitcount}")))]
+                + open(PATCH).read().splitlines()[:40 if QUIET else 70])
+save(False, out)   # the parent prints this if the child is killed before the next line
+print(out)
