@@ -20,7 +20,7 @@ CAP = 28
 MAX_FILES, MAX_HUNKS, MAX_LINES, PER_FILE, ADJ = 3, 4, int(os.environ.get("WHEEL_FIX_MAXLINES", "40")), 2, 60
 MIN_HITS, MIN_SCORE = 1, float(os.environ.get("WHEEL_FIX_MIN_SCORE", "0.3"))
 TEST_TIME = int(os.environ.get("WHEEL_FIX_TEST_TIME", "25"))
-HARD = int(os.environ.get("WHEEL_FIX_HARD", "85"))
+HARD = min(int(os.environ.get("WHEEL_FIX_HARD", "85")), 100)
 NOISE = re.compile(r"__version__|changelog|^\s*#|^\s*$")
 # prose and pull-request boilerplate: these match everywhere and outvote the one real identifier
 STOP = set("""the and for not but with from this that these those are was were has have had can could should would will
@@ -86,14 +86,18 @@ def revert():
             if r.returncode == 0: open(os.path.join(REPO, rel), "wb").write(r.stdout)
     del touched[:]
 
-if os.environ.get("WHEEL_FIX_CHILD") != str(os.getppid()):   # hard limit: the real run is a child that can be killed
+CHILD = "--child" in sys.argv
+print("WF", os.path.basename(__file__), HARD, CHILD, file=sys.stderr)
+sys.argv = [a for a in sys.argv if a != "--child"]
+
+if not CHILD:   # hard limit: the real run is a child that can be killed
     st = load_run()
     if st.get("pending"):   # an earlier run died with its patch in the tree
         touched[:] = [tuple(x) for x in st.get("files", [])]
         revert()
     save(False)
-    p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
-                         env=dict(os.environ, WHEEL_FIX_CHILD=str(os.getpid())), start_new_session=True)
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child"] + sys.argv[1:],
+                         start_new_session=True)
     def _term(*a): raise subprocess.TimeoutExpired("wheel-fix", HARD)
     signal.signal(signal.SIGTERM, _term)
     try: rc = p.wait(timeout=HARD)
@@ -111,6 +115,7 @@ if os.environ.get("WHEEL_FIX_CHILD") != str(os.getppid()):   # hard limit: the r
         revert(); save(False)
         print("MISS timeout" if rc is None else "MISS crash"); sys.exit(0)
     if rc is None: print(st.get("hit") or "MISS timeout")   # killed after its patch was final but before printing
+    elif rc: print("MISS crash")
     sys.exit(rc or 0)
 try:   # die with the parent if it is killed outright
     import ctypes; ctypes.CDLL(None).prctl(1, 9)
